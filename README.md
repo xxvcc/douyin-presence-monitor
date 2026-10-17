@@ -131,6 +131,8 @@ docker compose up -d
 ```sh
 douyin-monitor status
 douyin-monitor --json status
+douyin-monitor diagnostics
+douyin-monitor --json diagnostics
 douyin-monitor doctor
 douyin-monitor doctor --network
 douyin-monitor config validate
@@ -145,7 +147,9 @@ douyin-monitor backup
 douyin-monitor export --format csv --output "$DPM_HOME/exports/events.csv"
 ```
 
-`status`、普通 `doctor`、日志/事件查询不访问账号接口，不创建空数据库。`doctor --network`、`probe`、通知测试是显式网络操作。全局路径与 `--json` 参数在子命令之前。
+`status`、普通 `doctor`、`diagnostics`、日志/事件查询不访问账号接口，不创建空数据库。`doctor --network`、`probe`、通知测试是显式网络操作。全局路径与 `--json` 参数在子命令之前。
+
+`diagnostics` 是开发分支新增的只读历史展示，尚不包含在已发布的 v0.1.0 发行包中。默认中文输出，`--json` 提供结构化结果；可用 `diagnostics --target <已配置的sec_uid> --limit 10000` 限定目标及每目标最多读取的最新记录数。它只分析已有 schema 2 数据，不读取凭据、不增加请求、不写日志/状态/outbox，也不改变 `status` 输出。诊断口径及中断/截断边界见 [历史诊断](docs/operations.md#只读历史诊断)。
 
 `DPM_HOME` 派生 config/data/logs/backups 默认路径。导出默认应放在根内 exports，不允许覆盖配置、秘密、数据库等控制路径。迁移/测试可显式覆盖 `--config`、`--credentials`、`--state-dir`、`--log-dir`，对应 `DPM_CONFIG`、`DPM_CREDENTIALS`、`DPM_STATE_DIR`、`DPM_LOG_DIR`。备份默认位于根目录的 backups；显式输出到根外是操作者的另行选择。配置/目标/机器人切换要求停服务；重启后使用新配置，不承诺热更新。
 

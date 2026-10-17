@@ -74,6 +74,9 @@ def build_parser():
     run.add_argument('--no-notify', action='store_true')
     commands.add_parser('probe', help='explicit network identity and target probe; no persistence')
     commands.add_parser('status', help='offline read-only status; never creates or migrates SQLite')
+    diagnostics = commands.add_parser('diagnostics', help='read-only history diagnostics; no network, secrets or notifications')
+    diagnostics.add_argument('--target', help='one configured target sec_uid or profile URL')
+    diagnostics.add_argument('--limit', type=positive_int, default=10000, help='latest records per target (1..10000)')
     doctor = commands.add_parser('doctor', help='nonmutating offline checks by default')
     doctor.add_argument('--network', action='store_true', help='explicit identity/API connectivity checks; no messages')
     config = commands.add_parser('config').add_subparsers(dest='action', required=True)
@@ -378,6 +381,10 @@ def dispatch(args):
         audit(args, 'notify_recover')
         return result
     cfg = load_config(config_path)
+    if command == 'diagnostics':
+        from .diagnostics import diagnostic_snapshot
+        return diagnostic_snapshot(db_path, cfg, target=parse_target(args.target) if args.target else None,
+                                   limit=args.limit)
     if command == 'status':
         return snapshot(db_path, cfg)
     if command == 'doctor':
@@ -455,7 +462,11 @@ def main(argv=None) -> int:
         result = dispatch(args)
         if args.command == 'run' and type(result) is int:
             return result
-        emit(result, args)
+        if args.command == 'diagnostics' and not args.json:
+            from .diagnostics import render_diagnostics
+            print(render_diagnostics(result), flush=True)
+        else:
+            emit(result, args)
         return 0
     except (KeyboardInterrupt, EOFError):
         print(json.dumps({'error': 'cancelled'}), file=sys.stderr)

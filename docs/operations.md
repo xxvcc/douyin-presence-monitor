@@ -21,6 +21,30 @@ douyin-monitor logs --stream error --limit 100
 
 分别看进程心跳、采集健康、目标活动估计和 outbox。心跳新鲜不代表上游或 Telegram 正常。容器健康探针读 `$DPM_HOME/data` 下心跳，不把上游登录失效当作需要疯狂重启的理由。日志轮转/清理由应用执行，不依赖外部 `/var/log` 文件。
 
+## 只读历史诊断
+
+开发分支新增（已发布的 v0.1.0 发行包尚不包含）：
+
+```sh
+douyin-monitor diagnostics
+douyin-monitor --json diagnostics
+douyin-monitor diagnostics --target <已配置的sec_uid或完整主页URL> --limit 10000
+```
+
+命令读取一次一致的 SQLite 只读快照，可在采集服务运行、实例锁被持有时执行。不联网、不读取 Cookie/Bot Token、不修改数据库业务记录、不写应用日志、不发送通知，不改查询频率、600 秒活跃阈值或超时策略。仅支持 schema 2；不存在数据库时显示无样本，不自动初始化或迁移。现有 `status`、`doctor` 和运行状态机输出保持不变。
+
+“只读”指使用 SQLite `mode=ro` 与 `query_only`，不是文件系统绝对零写入：WAL 数据库的读取仍可能创建/使用 `-wal`、`-shm` 协调文件。原生安装建议以数据库所属服务账号执行，避免 root 在停服时创建归属错误的辅助文件：`sudo -u douyin-monitor "$DPM_HOME/bin/douyin-monitor" diagnostics`。不使用 `immutable=1` 忽略在线 WAL；停服后若曾用 root 管理，启动前按本页权限规则检查辅助文件归属。不要为诊断删除在线 WAL/SHM 或放宽凭据权限。
+
+显示内容：
+
+- **活跃时间推进**：比较插入顺序中相邻、有效、间隔在允许范围内的采样；分为已推进、未推进、只有基线、中断后基线、样本不可用或时间倒退。首次样本不计作推进，失败/未知/过大间隔前后不直接连接比较；旧时间戳重新出现不凭空制造推进。
+- **距上次观测推进**：从上次确认增加的采样记录时间算起，不从目标的 `last_active_time` 算起。采样记录时间在请求开始前取得，不是精确响应到达或目标操作时间。中间出现异常、中断或当前数据过期会明确提示，不能把这个时长解释成连续离线/持续未更新。
+- **响应新鲜度**：最后一条有效样本的记录时间和服务器时间都须处于 `max(90, poll_seconds * 3)` 秒窗口内。该窗口沿用采样连续性预算，只用于诊断，不是平台心跳或离线标准。失败的最新样本显示不可用，同时单独显示最近有效响应的年龄；服务器/采样时间偏差超出 300 秒，或记录时间/服务器时间位于诊断时刻的未来，显示时间异常而不是截成“0 秒前”。正常请求耗时造成的 `server_at > observed_at` 不会被误拒。每条历史响应还会按其采样时刻检查是否已经陈旧，发生过的断点不会因后来新鲜响应到达而消失。新鲜响应可以携带很久以前的活跃时间，两者不是同一概念。
+
+默认每个目标最多读取最新 10000 条记录（`--limit` 范围 1–10000），输出 `history_truncated` 标明是否还有更早记录。若窗口内没有找到可确认的推进，时长为未知，不把窗口长度、首次样本时间或当前状态当成上次推进。暂停目标会标明已暂停，但仍可查看其已有历史。此命令是展示，不作为自动重启或告警健康门；返回 0 只表示诊断读取成功。
+
+JSON 包括 `progress`、三态 `advanced_since_previous`（true/false/null）、`last_advance_observed_at`、`seconds_since_last_advance`、`continuous_since_last_advance`、`response_freshness`、`response_age_seconds`、`last_valid_response_age_seconds` 及窗口元数据。未知数值使用 null。默认中文展示不打印 sec_uid；JSON 为便于多目标关联会包含已配置目标标识与标签，仍属于私人运维数据，不公开上传。
+
 ## 修改、秘密与权限
 
 ```sh

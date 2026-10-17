@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add offline `diagnostics` with Chinese text and `--json` output from existing
+  schema-2 observations: timestamp advancement, time since an observed advance,
+  response freshness, and explicit missing/gapped/truncated-history boundaries.
+- Keep collector, status output, network requests, notification rules and database
+  schema unchanged. Diagnostics do not read credentials or write state/logs.
+
 ## 0.1.0
 
 Initial self-hosted release. Configuration and SQLite schema use version 2.
