@@ -57,6 +57,35 @@ def _heartbeat(path, stop):
         db.close()
 
 
+class CollectorProgress:
+    """Only the collector advances this clock; heartbeat never renews its lease.
+
+    Deadlines are health budgets, not hard cancellation of urllib socket waits.
+    Explicit scheduled backoff is included so an idle wait is not a hung call.
+    """
+    def __init__(self, db, cfg, targets):
+        self.db = db
+        self.poll_seconds = cfg['poll_seconds']
+        self.request_timeout = cfg.get('request_timeout', 12)
+        self.budget: float = max(90.0, self.request_timeout * 4)
+        self.targets = [target['target'] for target in targets]
+        self.last_completed_at = None
+
+    def mark(self, phase, *, target=None, next_due_at=None, completed_at=None):
+        now = time.time()
+        if completed_at is not None:
+            self.last_completed_at = completed_at
+        deadline = None if phase in ('idle', 'stopped') else (
+            max(now, next_due_at) if next_due_at is not None else now) + self.budget
+        self.db.runtime_metadata(collector={
+            'version': 1, 'phase': phase, 'updated_at': now,
+            'deadline_at': deadline, 'last_completed_at': self.last_completed_at,
+            'next_due_at': next_due_at, 'active_target': target,
+            'enabled_targets': self.targets, 'poll_seconds': self.poll_seconds,
+            'request_timeout': self.request_timeout,
+        })
+
+
 def sender_loop(path, cfg, credentials_dir, stop, fatal):
     """Single owner of delivery; failures never block the sampling thread."""
     db = Store(path)
@@ -137,6 +166,12 @@ def _delay(state, cfg, problem):
 
 
 def _advance(state, observation, problem, now, cfg, *, notify_allowed=True):
+    if observation is not None and problem is None:
+        from .health import observation_issue
+        issue = observation_issue(observation.active_at, observation.server_at, now,
+                                  now=now, poll_seconds=cfg['poll_seconds'])
+        if issue:
+            problem = Problem('future_active_time' if issue == 'future_active_time' else 'server_clock_invalid')
     events = advance(state, observation, problem, now, cfg['offline_after_seconds'],
                      cfg['unknown_reason_cooldown'], max_gap=max(90, cfg['poll_seconds'] * 3),
                      timeout_alert_after=cfg['timeout_alert_after'], notify_allowed=notify_allowed)
@@ -179,6 +214,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
         stop, fatal = threading.Event(), threading.Event()
         threads, previous_handlers = [], {}
         started = False
+        progress = None
         try:
             db.bind(cfg)
             # Reject known credential switches before any collection, even if getMe is down.
@@ -208,6 +244,8 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                     signal.signal(sig, lambda *_: stop.set())
             db.runtime_metadata(heartbeat_at=now, started_at=now, stopped_at=None, pid=os.getpid(), status='running')
             started = True
+            progress = CollectorProgress(db, cfg, targets)
+            progress.mark('starting' if targets else 'idle')
             _log('service_started', version=__version__, pid=os.getpid(), targets=len(targets))
             heartbeat = threading.Thread(target=_heartbeat, args=(path, stop), name='monitor-heartbeat')
             heartbeat.start(); threads.append(heartbeat)
@@ -226,6 +264,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                     shared_problem = None
                     try:
                         if now >= identity_until:
+                            progress.mark('identity')
                             client.verify_identity(cfg['observer_uid'])
                             identity_until = time.time() + 3600
                     except Problem as error:
@@ -237,6 +276,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                         # Network-timeout episodes instead retain their counters until
                         # collection resolves the timeout or ownership transfers below.
                         recovered_at = time.time()
+                        progress.mark('commit')
                         events = _advance(account, Observation(recovered_at, recovered_at), None, recovered_at, cfg)
                         db.save_account(account, events, cfg, recovered_at)
                         account_due = recovered_at
@@ -248,6 +288,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                         state = states[key]
                         observation, problem = None, shared_problem
                         if problem is None:
+                            progress.mark('presence', target=key)
                             wait = max(0, REQUEST_SPACING - (time.monotonic() - last_request))
                             if stop.wait(wait):
                                 break
@@ -262,6 +303,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                             finally:
                                 last_request = time.monotonic()
                         now = time.time()
+                        progress.mark('commit', target=key)
                         if shared_problem and not account_recorded:
                             identity_until = 0
                             if shared_problem.code == 'network_timeout':
@@ -305,6 +347,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                         record = _sample_record(state, observation, now)
                         db.save(state, record, events, {**cfg, **target}, cfg['retention_days'],
                                 announce=state.mode != 'unknown' and not no_notify)
+                        progress.mark('commit', target=key, completed_at=time.time())
                         due[key] = now + state.next_delay
                         _log('sample', level=logging.WARNING if state.mode == 'unknown' else logging.INFO, target=key, **record)
                         if once:
@@ -312,7 +355,9 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                 if once:
                     break
                 next_due = min(due.values(), default=time.time() + HEARTBEAT_SECONDS)
-                wait = min(HEARTBEAT_SECONDS, max(0.05, max(next_due, account_due) - time.time()))
+                actual_due = max(time.time(), next_due, account_due)
+                progress.mark('waiting' if targets else 'idle', next_due_at=actual_due if targets else None)
+                wait = min(HEARTBEAT_SECONDS, max(0.05, actual_due - time.time()))
                 stop.wait(wait)
             return 1 if fatal.is_set() else 0
         finally:
@@ -323,6 +368,8 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                 thread.join()
             try:
                 if started:
+                    if progress is not None:
+                        progress.mark('stopped')
                     db.runtime_metadata(heartbeat_at=time.time(), stopped_at=time.time(), status='stopped')
                     _log('service_stopped', pid=os.getpid(), fatal=fatal.is_set())
             finally:

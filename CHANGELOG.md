@@ -5,8 +5,18 @@
 - Add offline `diagnostics` with Chinese text and `--json` output from existing
   schema-2 observations: timestamp advancement, time since an observed advance,
   response freshness, and explicit missing/gapped/truncated-history boundaries.
-- Keep collector, status output, network requests, notification rules and database
-  schema unchanged. Diagnostics do not read credentials or write state/logs.
+- Diagnostics themselves do not read credentials or write state/logs.
+- Notify once on recovery when the last valid and current classifications differ,
+  including a previously silent timeout episode, without inventing gap events.
+  Same-classification silent recovery and third-consecutive-timeout alerts remain.
+- Persist collector phase/deadline separately from the process heartbeat; serialize
+  metadata updates so independent workers cannot overwrite each other's fields.
+- Add readonly `health` and effective status/doctor views, respecting scheduled
+  backoff and paused targets; stale, stopped or stalled data is not current presence.
+- Reject stale/clock-invalid responses as unknown, not as a departure. Preserve
+  polling/offline defaults, target scope, notification routes and schema 2.
+- No automatic collector restarts or new periodic health notifications; existing
+  history diagnostics and public v0.1.0 Release artifacts remain separate.
 
 ## 0.1.0
 

@@ -102,7 +102,12 @@ class SingleRootCLITests(unittest.TestCase):
         from douyin_monitor.health import main
         import time
         store = Store(self.state / 'monitor.sqlite3')
-        store.runtime_metadata(status='running', heartbeat_at=time.time(), stopped_at=None)
+        now = time.time()
+        store.runtime_metadata(status='running', heartbeat_at=now, started_at=now, stopped_at=None,
+                               collector={'version': 1, 'phase': 'idle', 'updated_at': now,
+                                          'deadline_at': None, 'next_due_at': None,
+                                          'last_completed_at': None, 'active_target': None,
+                                          'enabled_targets': [], 'poll_seconds': 60, 'request_timeout': 12})
         store.close()
         with patch.dict(os.environ, {'DPM_HOME': str(self.root)}, clear=True), redirect_stdout(io.StringIO()):
             self.assertEqual(main(), 0)

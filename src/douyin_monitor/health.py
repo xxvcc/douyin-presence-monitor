@@ -11,7 +11,6 @@ import os
 import time
 from pathlib import Path
 
-
 _PHASES = ('starting', 'identity', 'presence', 'commit', 'waiting', 'idle', 'stopped')
 _FIELDS = ('version', 'phase', 'updated_at', 'deadline_at', 'last_completed_at',
            'next_due_at', 'enabled_targets', 'active_target', 'poll_seconds', 'request_timeout')
@@ -143,8 +142,10 @@ def _collector(runtime, configured, now):
     monitored = set(enabled) if configured is None else {key for key, on in configured.items() if on}
     # Config is authoritative for paused/deleted targets. Their historical work
     # cannot supply a failing SLA for the currently monitored set.
-    if not monitored or (active is not None and active not in monitored):
+    if not monitored:
         return dict(out, healthy=True, status='idle', reason='')
+    if not monitored <= set(enabled):
+        return fail('configured_targets_mismatch')
     if phase == 'idle':
         return fail('enabled_targets_idle')
     if deadline < now:
@@ -227,8 +228,8 @@ def healthy(snapshot: dict, *, now: float | None = None) -> bool:
 
 def main() -> int:
     try:
-        from .storage import status_snapshot
         from .paths import installation_root
+        from .storage import status_snapshot
         state_dir = Path(os.environ.get("DPM_STATE_DIR", str(installation_root() / "data")))
         result = healthy(status_snapshot(state_dir / "monitor.sqlite3"))
     except Exception:  # noqa: BLE001 -- health probes fail closed without exposing errors

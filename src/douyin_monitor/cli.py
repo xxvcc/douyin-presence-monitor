@@ -74,6 +74,7 @@ def build_parser():
     run.add_argument('--no-notify', action='store_true')
     commands.add_parser('probe', help='explicit network identity and target probe; no persistence')
     commands.add_parser('status', help='offline read-only status; never creates or migrates SQLite')
+    commands.add_parser('health', help='read-only process/collector health; exit 1 if not healthy')
     diagnostics = commands.add_parser('diagnostics', help='read-only history diagnostics; no network, secrets or notifications')
     diagnostics.add_argument('--target', help='one configured target sec_uid or profile URL')
     diagnostics.add_argument('--limit', type=positive_int, default=10000, help='latest records per target (1..10000)')
@@ -146,13 +147,23 @@ def audit(args, event_name, **fields):
 
 
 def snapshot(db_path, cfg=None):
+    from .health import health_report
     if not db_path.exists():
-        return {'initialized': False, 'status': 'uninitialized', 'schema_version': None,
+        result = {'initialized': False, 'status': 'uninitialized', 'schema_version': None,
                 'targets': {}, 'outbox': {}, 'samples': 0, 'total_samples': 0,
                 'runtime': {'heartbeat_at': None, 'started_at': None, 'stopped_at': None,
                             'pid': None, 'status': 'stopped', 'stale': False}}
-    from .storage import status_snapshot
-    return status_snapshot(db_path, cfg)
+    else:
+        from .storage import status_snapshot
+        result = status_snapshot(db_path, cfg)
+    report = health_report(result, cfg)
+    result['health'] = report
+    for target, value in result['targets'].items():
+        view = report['targets'].get(target)
+        if view is not None:
+            value.update(recorded_mode=view['recorded_mode'], mode=view['effective_mode'],
+                         health_reason=view['reason'])
+    return result
 
 
 def _route_inputs(cfg):
@@ -387,6 +398,10 @@ def dispatch(args):
                                    limit=args.limit)
     if command == 'status':
         return snapshot(db_path, cfg)
+    if command == 'health':
+        from .health import health_report
+        from .storage import status_snapshot
+        return health_report(status_snapshot(db_path, cfg), cfg)
     if command == 'doctor':
         result = {'config_valid': True, 'network_checked': False, 'database': snapshot(db_path, cfg),
                   'recovery_pending': any((Path(args.state_dir)/name).exists() for name in (RECOVERY_MARKER, RESTORE_MARKER, 'init-recovery.json', 'restore-recovery.json'))}
@@ -467,6 +482,8 @@ def main(argv=None) -> int:
             print(render_diagnostics(result), flush=True)
         else:
             emit(result, args)
+        if args.command == 'health':
+            return 0 if isinstance(result, dict) and result.get('healthy') is True else 1
         return 0
     except (KeyboardInterrupt, EOFError):
         print(json.dumps({'error': 'cancelled'}), file=sys.stderr)

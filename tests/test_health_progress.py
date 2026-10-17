@@ -3,13 +3,12 @@ import copy
 import importlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-
+from pathlib import Path
 
 NOW = 1_800_000_000.0
 
@@ -150,7 +149,14 @@ class ProgressTests(unittest.TestCase):
             self.assertTrue(self.report(data, cfg)['healthy'])
         data['runtime']['collector']['enabled_targets'].append('b')
         report = self.report(data, config(('a', False), ('b', True)))
-        self.assertTrue(report['healthy'])
+        # A blocked shared collector still starves enabled b, even if a was paused.
+        self.assertFalse(report['healthy'])
+        self.assertEqual(report['targets']['b']['effective_mode'], 'unknown')
+
+    def test_enabled_config_target_missing_from_collector_cannot_be_healthy(self):
+        data = snapshot()
+        report = self.report(data, config(('a', True), ('b', True)))
+        self.assertFalse(report['healthy'])
         self.assertEqual(report['targets']['b']['effective_mode'], 'unknown')
 
     def test_synthetic_clock_and_exact_deadline(self):

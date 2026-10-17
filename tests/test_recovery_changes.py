@@ -113,6 +113,12 @@ class RecoveryChanges(unittest.TestCase):
         self.interrupt(state)
         self.assert_classification(self.recovery(state, NOW + 170), None, 'recent', False, False)
 
+    def test_unrepresentable_old_success_time_cannot_crash_recovery(self):
+        state = self.baseline(NOW - 900)
+        self.interrupt(state)
+        state.last_success_at = 10 ** 400
+        self.assert_classification(self.recovery(state, NOW + 170), None, 'recent', False, False)
+
     def test_normal_restart_only_baselines_even_with_retained_times(self):
         state = self.baseline(NOW - 900)
         state = State(**json.loads(json.dumps(dataclasses.asdict(state))))

@@ -9,7 +9,7 @@
 - Linux、Python 3.11+；运行依赖只有标准库。原生建议 systemd，也提供非 root Compose。Windows/macOS 不在首版验收范围。
 - 只添加自有或同意配合的目标；Telegram Bot 必须有明确接收 chat_id，私聊先 `/start`。
 - 默认每 60 秒检测，连接/读取等待 12 秒（不是严格整流程总时限），超过 600 秒才判断疑似离线。
-- 连续超时第 1、2 次内部记为未知、记日志、不通知；第 3 次告警一次。短暂抖动静默恢复，已告警未知恢复后才提醒。登录失效/账号不匹配立即提醒。
+- 连续超时第 1、2 次内部记为未知、记日志、不通知；第 3 次告警一次。同分类的短暂抖动静默恢复；开发分支在恢复后分类与中断前不同，或此前已告警时，发送一条恢复通知，不补造中断期间的切换时刻。登录失效/账号不匹配立即提醒。
 - 未知不能判下线。重启保留未知计数，已知状态重新建基线，不补造观察中断期间事件。
 - 每个目标独立状态和退避；采样与通知分开，Telegram 故障不阻塞采样。共享账号故障按账号报告。
 - outbox 固定原始目的地；发送超时后平台可能已经接受，重试可能重复。事件编号帮助识别，不宣称 exactly-once 或用户已读。永久错误保留为 blocked，需明确处理。
@@ -131,6 +131,7 @@ docker compose up -d
 ```sh
 douyin-monitor status
 douyin-monitor --json status
+douyin-monitor --json health
 douyin-monitor diagnostics
 douyin-monitor --json diagnostics
 douyin-monitor doctor
@@ -147,9 +148,11 @@ douyin-monitor backup
 douyin-monitor export --format csv --output "$DPM_HOME/exports/events.csv"
 ```
 
-`status`、普通 `doctor`、`diagnostics`、日志/事件查询不访问账号接口，不创建空数据库。`doctor --network`、`probe`、通知测试是显式网络操作。全局路径与 `--json` 参数在子命令之前。
+`status`、`health`、普通 `doctor`、`diagnostics`、日志/事件查询不访问账号接口，不创建空数据库。`doctor --network`、`probe`、通知测试是显式网络操作。全局路径与 `--json` 参数在子命令之前。
 
-`diagnostics` 是开发分支新增的只读历史展示，尚不包含在已发布的 v0.1.0 发行包中。默认中文输出，`--json` 提供结构化结果；可用 `diagnostics --target <已配置的sec_uid> --limit 10000` 限定目标及每目标最多读取的最新记录数。它只分析已有 schema 2 数据，不读取凭据、不增加请求、不写日志/状态/outbox，也不改变 `status` 输出。诊断口径及中断/截断边界见 [历史诊断](docs/operations.md#只读历史诊断)。
+`diagnostics` 和可靠性改进均为开发分支新增，尚不包含在已发布的 v0.1.0 发行包中。诊断默认中文输出，`--json` 提供结构化结果；可用 `diagnostics --target <已配置的sec_uid> --limit 10000` 限定目标及每目标最多读取的最新记录数。它只分析已有 schema 2 数据，不读取凭据、不增加请求、不写日志/状态/outbox。诊断口径及中断/截断边界见 [历史诊断](docs/operations.md#只读历史诊断)。
+
+`health` 分开报告进程心跳、采集进度与目标数据有效性；退出码 0 表示进程/采集调度健康，1 表示停机、卡住、缺少进度或时间异常，不承诺上游登录或 Telegram 可用。正常登录/限流退避不判采集卡死。`status`/`doctor` 附带同一健康报告：目标 `mode` 是当前可用判断，`recorded_mode` 保留最后落库分类；停止、卡住或数据过期时不会把旧活跃分类冒充实时状态。详情见 [健康与日志](docs/operations.md#健康与日志)。
 
 `DPM_HOME` 派生 config/data/logs/backups 默认路径。导出默认应放在根内 exports，不允许覆盖配置、秘密、数据库等控制路径。迁移/测试可显式覆盖 `--config`、`--credentials`、`--state-dir`、`--log-dir`，对应 `DPM_CONFIG`、`DPM_CREDENTIALS`、`DPM_STATE_DIR`、`DPM_LOG_DIR`。备份默认位于根目录的 backups；显式输出到根外是操作者的另行选择。配置/目标/机器人切换要求停服务；重启后使用新配置，不承诺热更新。
 

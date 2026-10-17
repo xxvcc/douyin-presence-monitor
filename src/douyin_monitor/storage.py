@@ -363,6 +363,9 @@ class Store:
 
     def runtime_metadata(self, **updates):
         with self.db:
+            # The heartbeat and collector own separate connections. Lock BEFORE
+            # reading so their disjoint updates cannot overwrite each other.
+            self.db.execute('BEGIN IMMEDIATE')
             value = json.loads(_meta(self.db, 'runtime', '{}'))
             value.update(updates)
             _put(self.db, 'runtime', json.dumps(value))

@@ -83,9 +83,12 @@ class State:
         self.unknown_alerted = False
 
 def numeric(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 def business_check(body):
     if not isinstance(body, dict): raise Problem('non_json_response')
