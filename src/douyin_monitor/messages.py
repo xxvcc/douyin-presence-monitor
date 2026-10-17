@@ -71,7 +71,11 @@ def render_event(event, s, cfg):
                           '<i>首次读取仅建基线，不算一次新上线。</i>']
             elif kind=='recovered':
                 if event.get('reason') in REASONS: lines += ['此前异常：'+escape(REASONS[event['reason']][0])]
-                lines += ['已恢复有效采样。', '<i>中断期间的上下线不作推断。</i>']
+                if event.get('classification_changed'):
+                    lines += ['采样恢复，与中断前分类不同（按当前阈值比较最后有效采样）。',
+                              '<i>中断期间实际切换时刻未知；不推断期间的上下线或在线时长。</i>']
+                else:
+                    lines += ['已恢复有效采样。', '<i>中断期间的上下线不作推断。</i>']
             else: lines += ['<i>活跃状态为估算，不代表准确在线时长。</i>']
     footer='北京时间 UTC+8 · 抖音活动监测'
     if event.get('id') is not None: footer+=f' · 事件 #{escape(str(event["id"]))}'

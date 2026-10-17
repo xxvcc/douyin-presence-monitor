@@ -53,7 +53,10 @@ class TimeoutDebounceTests(unittest.TestCase):
         self.error_sample(1); self.error_sample(2)
         events=self.recover(20,active=NOW)
         self.assertEqual(self.s.mode,'inactive')
-        self.assertFalse(any(e['notify'] for e in events))
+        # The changed classification merits one recovery, not a fabricated offline.
+        self.assertEqual([e['kind'] for e in events],['recovered'])
+        self.assertTrue(events[0]['notify'])
+        self.assertTrue(events[0]['classification_changed'])
         self.assertNotIn('offline',[e['kind'] for e in events])
     def test_alerted_episode_sends_one_recovery(self):
         for i in (1,2,3): self.error_sample(i)

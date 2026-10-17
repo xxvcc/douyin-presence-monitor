@@ -144,6 +144,13 @@ def advance(s, observation, problem, now, threshold=600, unknown_cooldown=300, m
     if observation is None: raise ValueError('observation or problem required')
     gap = previous not in ('initial','unknown') and s.last_success_at > 0 and now-s.last_success_at > max_gap
     previous_active = s.active_at
+    # Unknown preserves these timestamps. Compare the two valid samples using
+    # today's threshold, never age the old sample through the unobserved gap.
+    previous_mode = None
+    if (previous != 'initial' and
+            all((value := numeric(t)) is not None and value > 0
+                for t in (s.active_at, s.server_at, s.last_success_at))):
+        previous_mode = 'recent' if max(0, s.server_at-s.active_at) <= threshold else 'inactive'
     was_reason = s.reason or ('sampling_gap' if gap else '')
     was_alerted=s.unknown_alerted
     s.active_at = observation.active_at; s.server_at = observation.server_at
@@ -154,7 +161,10 @@ def advance(s, observation, problem, now, threshold=600, unknown_cooldown=300, m
     if previous == 'initial':
         return [{'kind':'baseline','at':now,'reason':'','notify':False}]
     if previous == 'unknown' or gap:
-        return [{'kind':'recovered','at':now,'reason':was_reason,'notify':was_alerted}]
+        changed = previous_mode is not None and previous_mode != s.mode
+        return [{'kind':'recovered','at':now,'reason':was_reason,
+                 'previous_mode':previous_mode,'current_mode':s.mode,'classification_changed':changed,
+                 'notify':notify_allowed and (was_alerted or changed)}]
     if previous == 'inactive' and s.mode == 'recent' and observation.active_at > previous_active:
         return [{'kind':'online','at':now,'reason':'','notify':True}]
     if previous == 'recent' and s.mode == 'inactive':
