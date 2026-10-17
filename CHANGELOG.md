@@ -9,6 +9,8 @@
 - Notify once on recovery when the last valid and current classifications differ,
   including a previously silent timeout episode, without inventing gap events.
   Same-classification silent recovery and third-consecutive-timeout alerts remain.
+- Preserve the first-success baseline boundary across initial request failures and
+  repeated restarts, using transactional metadata rather than new State fields.
 - Persist collector phase/deadline separately from the process heartbeat; serialize
   metadata updates so independent workers cannot overwrite each other's fields.
 - Add readonly `health` and effective status/doctor views, respecting scheduled

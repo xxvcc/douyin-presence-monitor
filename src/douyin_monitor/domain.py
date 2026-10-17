@@ -69,10 +69,16 @@ class State:
     # True once this unknown episode has queued an alert; outbox preserves delivery order.
     unknown_alerted: bool = False
     next_delay: float = 30
+    def __post_init__(self):
+        # Not a dataclass/payload field: Store persists an invalidation marker in
+        # meta so older schema-2 executables can still read State unchanged.
+        self._comparison_allowed = True
+
     def reset_confidence(self):
         # Unknown already carries no presence confidence. Preserve its alert/counter
         # across restarts so short process restarts cannot suppress or duplicate it.
         if self.mode=='unknown': return
+        self._comparison_allowed = False
         self.mode = 'initial'
         self.reason = ''
         self.unknown_since = 0
@@ -150,13 +156,14 @@ def advance(s, observation, problem, now, threshold=600, unknown_cooldown=300, m
     # Unknown preserves these timestamps. Compare the two valid samples using
     # today's threshold, never age the old sample through the unobserved gap.
     previous_mode = None
-    if (previous != 'initial' and
+    if (previous != 'initial' and s._comparison_allowed and
             all((value := numeric(t)) is not None and value > 0
                 for t in (s.active_at, s.server_at, s.last_success_at))):
         previous_mode = 'recent' if max(0, s.server_at-s.active_at) <= threshold else 'inactive'
     was_reason = s.reason or ('sampling_gap' if gap else '')
     was_alerted=s.unknown_alerted
     s.active_at = observation.active_at; s.server_at = observation.server_at
+    s._comparison_allowed = True
     s.last_success_at = now; s.failures = 0; s.reason = ''; s.detail = ''
     s.timeout_streak=0; s.unknown_alerted=False
     s.mode = 'recent' if max(0, observation.server_at-observation.active_at) <= threshold else 'inactive'

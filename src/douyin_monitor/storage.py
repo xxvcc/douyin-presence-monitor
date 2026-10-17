@@ -13,7 +13,7 @@ import re
 import sqlite3
 import time
 
-from .domain import State, REASONS
+from .domain import State, REASONS, numeric
 from .messages import render_event, telegram_payload
 
 SCHEMA_VERSION = 2
@@ -79,6 +79,28 @@ def _meta(db, key, default=None):
 
 def _put(db, key, value):
     db.execute('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+
+
+def _guarded_state(db, payload, key):
+    state = _state(payload)
+    guard = _meta(db, key)
+    if guard is not None:
+        try:
+            invalidated_success_at = json.loads(guard)
+            # A rollback executable may have collected newer successful data
+            # without clearing this marker. Do not invalidate that newer sample.
+            state._comparison_allowed = (numeric(invalidated_success_at) is not None
+                                         and invalidated_success_at != state.last_success_at)
+        except (TypeError, ValueError):
+            state._comparison_allowed = False
+    return state
+
+
+def _save_comparison_guard(db, state, key):
+    if state._comparison_allowed:
+        db.execute('DELETE FROM meta WHERE key=?', (key,))
+    else:
+        _put(db, key, json.dumps(state.last_success_at))
 
 
 def _readonly(path):
@@ -300,7 +322,7 @@ class Store:
         if self.version != 2:
             raise ValueError('bind and migrate before loading state')
         row = self.db.execute('SELECT payload FROM state WHERE target=?', (target,)).fetchone()
-        return _state(row[0]) if row else State()
+        return _guarded_state(self.db, row[0], 'comparison_unconfirmed:target:' + target) if row else State()
 
     def _check_route(self, cfg):
         old = _meta(self.db, 'binding')
@@ -344,6 +366,7 @@ class Store:
                 _put(self.db, 'announced:' + target, '1')
             self.db.execute('INSERT INTO state(target,payload) VALUES(?,?) ON CONFLICT(target) DO UPDATE SET payload=excluded.payload',
                             (target, json.dumps(dataclasses.asdict(state))))
+            _save_comparison_guard(self.db, state, 'comparison_unconfirmed:target:' + target)
             self.db.execute('INSERT INTO observations(observed_at,payload,target) VALUES(?,?,?)', (now, json.dumps(observation), target))
             _put(self.db, 'total_samples', int(_meta(self.db, 'total_samples', 0)) + 1)
             self._events(state, events, cfg, now)
@@ -353,12 +376,13 @@ class Store:
             self.db.execute('DELETE FROM events WHERE created_at<? AND id NOT IN (SELECT event_id FROM outbox)', (cutoff,))
 
     def load_account(self):
-        return _state(_meta(self.db, 'account_state', '{}'))
+        return _guarded_state(self.db, _meta(self.db, 'account_state', '{}'), 'comparison_unconfirmed:account')
 
     def save_account(self, state, events, cfg, now):
         with self.db:
             self._check_route(cfg)
             _put(self.db, 'account_state', json.dumps(dataclasses.asdict(state)))
+            _save_comparison_guard(self.db, state, 'comparison_unconfirmed:account')
             self._events(state, events, {**cfg, 'label': '观察账号', 'target': ''}, now, scope='account')
 
     def runtime_metadata(self, **updates):
