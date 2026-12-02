@@ -14,7 +14,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import csv
-import fcntl
 import hashlib
 import importlib
 import json
@@ -30,6 +29,9 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from .locking import InstanceLock
+from .management import (assert_no_recovery, recovery_marker, trusted_recovery_directory,
+                         trusted_recovery_file, private_directory)
 from .observability import _since, redact
 
 _FORMAT = 'douyin-presence-monitor-backup'
@@ -37,7 +39,7 @@ _MEMBERS = {'config.json', 'monitor.sqlite3', 'manifest.json'}
 _CONFIG_KEYS = {'schema_version', 'observer_uid', 'targets', 'target', 'label', 'chat_id', 'thread_id',
                 'telegram_proxy', 'poll_seconds', 'offline_after_seconds', 'request_timeout',
                 'timeout_alert_after', 'unknown_reason_cooldown', 'retention_days',
-                'log_retention_days', 'log_max_bytes', 'log_total_bytes'}
+                'log_retention_days', 'log_max_bytes', 'log_total_bytes', 'notification_bot_id'}
 _LEGACY_COLUMNS = {
     'meta': ['key', 'value'], 'state': ['id', 'payload'],
     'observations': ['id', 'observed_at', 'payload'],
@@ -212,10 +214,18 @@ def _inspect(db, cfg=None, *, scan_secrets=True):
             if str(binding[key]) != str(cfg.get(key)):
                 raise ValueError('configuration and database bindings differ')
         if version < 2:
-            targets = cfg.get('targets', [])
-            target = cfg.get('target') or (targets[0]['target'] if targets else None)
-            if binding.get('target') != target or len(cfg.get('targets', [target])) != 1:
+            targets = {t['target'] for t in cfg.get('targets', [])} | {cfg.get('target')}
+            if not binding.get('target') or binding['target'] not in targets:
                 raise ValueError('legacy target binding differs')
+        if cfg.get('notification_bot_id'):
+            bot = db.execute("SELECT value FROM meta WHERE key='notification_bot'").fetchone()
+            sender = db.execute("SELECT value FROM meta WHERE key='notification_sender'").fetchone()
+            sender_state = _json(sender[0]) if sender else {}
+            if not isinstance(sender_state, dict):
+                raise ValueError('invalid notification sender state')
+            expected = sender_state.get('expected_bot_id')
+            if any(value and value != cfg['notification_bot_id'] for value in (bot[0] if bot else None, expected)):
+                raise ValueError('configuration and database bot identities differ')
     if scan_secrets:
         for table in sorted(tables):
             for row in db.execute('SELECT * FROM "' + table + '"'):
@@ -358,30 +368,44 @@ def verify_backup(backup_dir):
     return manifest
 
 
-@contextmanager
-def _instance_lock(path):
-    # Same Linux flock inode/protocol as locking.InstanceLock, with no dependency
-    # on the collector module and no unlink on release.
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError('unsafe monitor lock file')
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('monitor is running; stop it before restore') from None
-        yield
-    finally:
-        os.close(fd)
-
-
 def _sidecars_absent(path):
     # Even an apparently empty WAL can belong to a writer. Do not checkpoint or
     # unlink it here: only its owning connection can safely close it.
     if any(Path(str(path) + suffix).exists() or Path(str(path) + suffix).is_symlink()
            for suffix in ('-wal', '-shm', '-journal')):
         raise RuntimeError('SQLite sidecars present; close all database connections before restore')
+
+
+def _prepare_restore(db_path):
+    """Resolve stale WAL under monitor.lock without requiring working application data."""
+    from .storage import _schema
+    if db_path.exists() or db_path.is_symlink():
+        _regular(db_path)
+        for suffix in ('-wal', '-shm', '-journal'):
+            sidecar = Path(str(db_path) + suffix)
+            if os.path.lexists(sidecar):
+                _regular(sidecar)
+        # SQLite must dispose of its own stale sidecars. Corrupt files without
+        # sidecars can be saved byte-for-byte in the journal before replacement.
+        connection = sqlite3.connect(db_path.as_uri() + '?mode=rw', uri=True, timeout=1)
+        try:
+            connection.execute('PRAGMA trusted_schema=OFF')
+            connection.execute('BEGIN EXCLUSIVE')
+            if (connection.execute('PRAGMA user_version').fetchone()[0]
+                    or connection.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()):
+                _schema(connection)  # refuse a valid, unrelated or unsupported database
+            connection.rollback()
+            if any(os.path.lexists(str(db_path) + suffix) for suffix in ('-wal', '-shm')):
+                result = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                if result and result[0]:
+                    raise ValueError('database connections still active; restore refused')
+        except sqlite3.DatabaseError as error:
+            primary_code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+            if primary_code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+        finally:
+            connection.close()
+    _sidecars_absent(db_path)
 
 
 def _replace(source, destination):
@@ -426,15 +450,15 @@ def _marker_path(db_path):
 
 def _rollback(marker, config_path, db_path):
     """Recover original bytes, never external paths supplied by a forged marker."""
-    journal = _json(_read(marker, 1024 * 1024))
+    journal = _json(_read(trusted_recovery_file(marker), 1024 * 1024))
     keys = {'format', 'config_path', 'db_path', 'safety_backup', 'originals'}
     if (not isinstance(journal, dict) or set(journal) != keys or journal['format'] != 'dpm-restore-1' or
             journal['config_path'] != str(config_path) or journal['db_path'] != str(db_path)):
         raise ValueError('invalid recovery marker; manual review required')
     safety = Path(journal['safety_backup'])
-    if safety.parent != db_path.parent or not re.fullmatch(r'\.dpm-restore-safety-[0-9a-f]{32}', safety.name):
+    if safety.parent != marker.parent or not re.fullmatch(r'\.dpm-restore-safety-[0-9a-f]{32}', safety.name):
         raise ValueError('invalid recovery safety path')
-    _directory(safety)
+    trusted_recovery_directory(safety)
     originals = journal['originals']
     if not isinstance(originals, dict) or set(originals) != {'config.json', 'monitor.sqlite3'}:
         raise ValueError('invalid recovery metadata')
@@ -447,7 +471,7 @@ def _rollback(marker, config_path, db_path):
         meta = item['metadata']
         if (not isinstance(meta, dict) or set(meta) != {'uid', 'gid', 'mode'} or
                 any(type(v) is not int or v < 0 for v in meta.values()) or meta['mode'] > 0o7777 or
-                _hash(safety / name) != item['hash']):
+                _hash(trusted_recovery_file(safety / name)) != item['hash']):
             raise ValueError('invalid recovery data')
     _sidecars_absent(db_path)
     for name, path in (('monitor.sqlite3', db_path), ('config.json', config_path)):
@@ -482,19 +506,22 @@ def restore_backup(backup_dir, config_path, db_path, lock_path):
     if len({p.resolve() for p in (config_path, db_path, lock_path)}) != 3:
         raise ValueError('config, database and lock must have distinct paths')
     for parent in {config_path.parent, db_path.parent, lock_path.parent}:
-        _directory(parent)
-    marker = _marker_path(db_path)
-    with _instance_lock(lock_path):
-        _sidecars_absent(db_path)
+        private_directory(parent)
+    with InstanceLock(lock_path):
+        assert_no_recovery(db_path.parent, config_path=config_path, allow_restore=True)
+        marker = recovery_marker(config_path, db_path.parent, _marker_path(db_path).name)
         recovered = None
         if marker.exists() or marker.is_symlink():
             recovered = str(_rollback(marker, config_path, db_path))
         manifest = verify_backup(backup_dir)
+        _prepare_restore(db_path)
+        # New material always goes in the configuration owner's trust boundary.
+        marker = config_path.parent / _marker_path(db_path).name
         backup = Path(backup_dir).absolute()
         members = {(backup / n).resolve() for n in _MEMBERS}
         if config_path.resolve() in members or db_path.resolve() in members:
             raise ValueError('restore destinations must not overwrite the backup')
-        safety = db_path.parent / ('.dpm-restore-safety-' + uuid.uuid4().hex)
+        safety = marker.parent / ('.dpm-restore-safety-' + uuid.uuid4().hex)
         safety.mkdir(mode=0o700)
         originals = {}
         staged = []
@@ -513,7 +540,14 @@ def restore_backup(backup_dir, config_path, db_path, lock_path):
             _fsync_dir(safety.parent)
             for name, path in (('monitor.sqlite3', db_path), ('config.json', config_path)):
                 item = originals[name]
-                stage = _stage(backup / name, path, item['metadata'] if item else None)
+                if item:
+                    metadata = item['metadata']
+                else:
+                    owner = path.parent.stat()
+                    group_read = (path == config_path and owner.st_uid == 0 and owner.st_gid != 0
+                                  and owner.st_mode & 0o040 and not owner.st_mode & 0o022)
+                    metadata = {'uid': owner.st_uid, 'gid': owner.st_gid, 'mode': 0o640 if group_read else 0o600}
+                stage = _stage(backup / name, path, metadata)
                 staged.append((stage, path))
                 if _hash(stage) != manifest['files'][name]:
                     raise ValueError('backup changed during restore')
@@ -589,7 +623,8 @@ def export_data(db_path, output_path, *, format='csv', target=None, since=None):
     try:
         with _readonly(db_path) as db:
             db.execute('BEGIN')
-            _inspect(db, scan_secrets=False)
+            inspected = _inspect(db, scan_secrets=False)
+            legacy_binding = inspected['binding'] if inspected['db_user_version'] < 2 else {}
             query = 'SELECT * FROM events'
             args = []
             if cutoff is not None:
@@ -607,11 +642,11 @@ def export_data(db_path, output_path, *, format='csv', target=None, since=None):
                     payload = _json(row['payload'])
                     if not isinstance(payload, dict):
                         raise ValueError('invalid event payload')
-                    event_target = payload.get('target', row['target'] if 'target' in row.keys() else None)
+                    event_target = payload.get('target', row['target'] if 'target' in row.keys() else legacy_binding.get('target'))
                     if target is not None and event_target != target:
                         continue
                     record = redact({'id': row['id'], 'created_at': row['created_at'], 'kind': row['kind'],
-                                     'target': event_target, 'observer_uid': payload.get('observer_uid'), 'payload': payload})
+                                     'target': event_target, 'observer_uid': payload.get('observer_uid', legacy_binding.get('observer_uid')), 'payload': payload})
                     if writer:
                         writer.writerow([_csv_safe(record[key]) for key in ('id', 'created_at', 'kind', 'target', 'observer_uid')] +
                                         [_csv_safe(json.dumps(record['payload'], ensure_ascii=False, allow_nan=False))])

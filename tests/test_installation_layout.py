@@ -23,10 +23,10 @@ class InstallationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        self.wheel = self.base / 'douyin_presence_monitor-0.1.0-py3-none-any.whl'
+        self.wheel = self.base / 'douyin_presence_monitor-0.2.0-py3-none-any.whl'
         with zipfile.ZipFile(self.wheel, 'w') as z:
-            z.writestr('douyin_presence_monitor-0.1.0.dist-info/METADATA',
-                       'Name: douyin-presence-monitor\nVersion: 0.1.0\n')
+            z.writestr('douyin_presence_monitor-0.2.0.dist-info/METADATA',
+                       'Name: douyin-presence-monitor\nVersion: 0.2.0\n')
 
     def args(self, *extra):
         return ['--wheel', str(self.wheel), '--root', str(self.base/'instance'), *extra]
@@ -67,7 +67,7 @@ class InstallationTests(unittest.TestCase):
         root = self.base/'instance'
         (root/'data').mkdir(parents=True)
         (root/'data/monitor.lock').write_text('sentinel lock')
-        (root/'releases/0.1.0').mkdir(parents=True)
+        (root/'releases/0.2.0').mkdir(parents=True)
         (root/'config').mkdir()
         (root/'config/config.json').write_text('do not replace')
         with patch.object(self.installer, 'install') as install:
@@ -100,7 +100,7 @@ class InstallationTests(unittest.TestCase):
             finally:
                 os.umask(old_umask)
             account.assert_not_called()
-        self.assertEqual(os.readlink(root/'current'), 'releases/0.1.0')
+        self.assertEqual(os.readlink(root/'current'), 'releases/0.2.0')
         for name in ('config', 'data', 'logs', 'backups', 'exports'):
             self.assertEqual(stat.S_IMODE((root/name).stat().st_mode), 0o700)
             self.assertEqual(list((root/name).iterdir()), [])
@@ -108,7 +108,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((root/name).stat().st_mode), 0o755)
         result = subprocess.run([str(root/'bin/douyin-monitor'), '--version'],
                                 capture_output=True, text=True, check=True)
-        self.assertEqual(result.stdout.strip(), '0.1.0')
+        self.assertEqual(result.stdout.strip(), '0.2.0')
         subprocess.run(['/bin/sh', '-n', str(root/'bin/douyin-monitor')], check=True)
         self.assertEqual(self.installer.main(args), 1)
         self.assertTrue((root/'current/venv/bin/python').is_file())

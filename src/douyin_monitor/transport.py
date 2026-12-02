@@ -2,7 +2,10 @@
 from __future__ import annotations
 import datetime as dt
 from email.utils import parsedate_to_datetime
+import http.client
 import json
+import math
+import re
 import socket
 import ssl
 import time
@@ -41,34 +44,57 @@ def _retry_after(value):
         try:
             return max(0, (parsedate_to_datetime(value) - dt.datetime.now(dt.timezone.utc)).total_seconds())
         except (ValueError, TypeError, OverflowError):
-            return 120
+            return 0
 
 
-def json_request(url, data=None, headers=None, proxy=None, timeout=12):
-    # An empty ProxyHandler prevents HTTP_PROXY/HTTPS_PROXY inheritance.
-    proxies = {'http': proxy, 'https': proxy} if proxy else {}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), NoRedirect())
+def _http_retry_delay(error, *, telegram):
+    header = _retry_after(error.headers.get('Retry-After'))
+    delay = header if math.isfinite(header) and header > 0 else 0
+    if telegram:
+        try:
+            raw = error.read(65537)
+            body = json.loads(raw) if len(raw) <= 65536 else None
+            params = body.get('parameters') if isinstance(body, dict) else None
+            seconds = params.get('retry_after') if isinstance(params, dict) else None
+            if type(seconds) is int and 0 < seconds <= 2**31 - 1:
+                delay = max(delay, seconds)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            pass
+    return delay or 120
+
+
+def json_request(url, data=None, headers=None, proxy=None, timeout=12, *, max_bytes=65536, on_oversize=None):
+    # ProxyHandler checks the environment bypass list even for an explicit proxy.
+    # Disable its routing and bind the configured endpoint directly to this request.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     req = urllib.request.Request(url, data=data, headers=headers or {})
+    if proxy:
+        endpoint = urllib.parse.urlsplit(proxy)
+        # urllib otherwise sends the proxy's Host header inside the TLS tunnel.
+        req.add_unredirected_header('Host', req.host)
+        req.set_proxy(endpoint.netloc, endpoint.scheme)
     try:
         with opener.open(req, timeout=timeout) as response:
-            raw = response.read(65537)
+            raw = response.read(max_bytes + 1)
     except urllib.error.HTTPError as exc:
         code = exc.code
-        retry = _retry_after(exc.headers.get('Retry-After', '120')) if code == 429 else 0
-        exc.close()
+        with exc:
+            retry = _http_retry_delay(exc, telegram=req.origin_req_host == 'api.telegram.org') if code == 429 else 0
         reason = {429: 'rate_limited', 401: 'login_expired', 403: 'access_denied'}.get(code, 'http_error')
         if 300 <= code < 400:
             reason = 'redirect_blocked'
         raise Problem(reason, f'http={code}', retry) from None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise classify_transport(exc) from None
-    if len(raw) > 65536:
+    if len(raw) > max_bytes:
+        if on_oversize is not None:
+            return on_oversize(raw)
         raise Problem('response_too_large')
     if not raw.strip():
         raise Problem('empty_response')
     try:
         body = json.loads(raw)
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         raise Problem('non_json_response') from None
     if not isinstance(body, dict):
         raise Problem('non_json_response')
@@ -105,6 +131,15 @@ class DouyinClient:
         return parse_presence(self.request(API, data), target, time.time())
 
 
+def _skip_oversize_update(raw):
+    # getUpdates requests one update. Only accept an ID from Telegram's envelope,
+    # never from a quoted value, nested field or other user-controlled text.
+    match = re.match(rb'\s*\{\s*"ok"\s*:\s*true\s*,\s*"result"\s*:\s*\[\s*\{\s*"update_id"\s*:\s*(0|[1-9][0-9]{0,15})\s*,', raw)
+    if not match:
+        raise Problem('response_too_large')
+    return {'ok': True, 'result': [{'update_id': int(match[1])}]}
+
+
 class TelegramClient:
     def __init__(self, token, proxy=None, timeout=12):
         self.token = token
@@ -113,11 +148,12 @@ class TelegramClient:
         self.last_receipt = None
         self.last_receipt_summary = None
 
-    def _call(self, method, payload=None):
+    def _call(self, method, payload=None, *, result_type=dict, **request_options):
+        request_options.setdefault('timeout', self.timeout)
         try:
             body = json_request('https://api.telegram.org/bot' + self.token + '/' + method,
                                 json.dumps(payload or {}).encode(), {'Content-Type': 'application/json'},
-                                self.proxy, timeout=self.timeout)
+                                self.proxy, **request_options)
         except Problem as error:
             # HTTP failures contain only a controlled code, not raw descriptions/URLs.
             code = int(error.detail.removeprefix('http=')) if error.detail.startswith('http=') else 0
@@ -131,7 +167,7 @@ class TelegramClient:
                           f'telegram_code={code}' if type(code) is int else 'telegram_api_error',
                           retry, permanent=type(code) is int and 400 <= code < 500 and code not in (408, 429))
         result = body.get('result')
-        if not isinstance(result, dict):
+        if type(result) is not result_type or (result_type is bool and not result):
             raise Problem('http_error', 'telegram_invalid_result')
         return result
 
@@ -146,6 +182,45 @@ class TelegramClient:
         if str(result.get('id')) != str(chat_id):
             raise Problem('http_error', 'telegram_chat_mismatch', permanent=True)
         return result
+
+    def has_webhook(self):
+        webhook_url = self._call('getWebhookInfo').get('url')
+        if not isinstance(webhook_url, str):
+            raise Problem('http_error', 'telegram_invalid_result')
+        return bool(webhook_url)
+
+    def register_menu(self, chat_id):
+        # A chat-scoped command list leaves global commands and other chats alone.
+        scope = {'type': 'chat', 'chat_id': chat_id}
+        commands = self._call('getMyCommands', {'scope': scope}, result_type=list)
+        if not any(c.get('command') == 'menu' for c in commands if isinstance(c, dict)):
+            commands.append({'command': 'menu', 'description': '打开监测看板和设置'})
+            self._call('setMyCommands', {'scope': scope, 'commands': commands}, result_type=bool)
+
+    def get_updates(self, offset, poll_seconds):
+        data = {'limit': 1, 'timeout': poll_seconds, 'allowed_updates': ['message', 'callback_query']}
+        if offset is not None:
+            data['offset'] = offset
+        updates = self._call('getUpdates', data, result_type=list,
+                             timeout=poll_seconds + self.timeout, max_bytes=1024 * 1024,
+                             on_oversize=_skip_oversize_update)
+        if len(updates) > 1 or any(not isinstance(item, dict) or type(item.get('update_id')) is not int
+                                   or item['update_id'] < 0 for item in updates):
+            raise Problem('http_error', 'telegram_invalid_result')
+        return updates
+
+    def answer_callback(self, callback_id):
+        self._call('answerCallbackQuery', {'callback_query_id': callback_id}, result_type=bool)
+
+    def edit_menu(self, chat_id, message_id, text, rows):
+        result = self._call('editMessageText', {
+            'chat_id': chat_id, 'message_id': message_id, 'text': text,
+            'reply_markup': {'inline_keyboard': rows}, 'link_preview_options': {'is_disabled': True},
+        })
+        chat = result.get('chat')
+        if (not isinstance(chat, dict) or chat.get('id') != chat_id or result.get('text') != text
+                or result.get('message_id') != message_id):
+            raise Problem('http_error', 'telegram_receipt_mismatch', permanent=True)
 
     def send(self, payload):
         self.last_receipt = self.last_receipt_summary = None

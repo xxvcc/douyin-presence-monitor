@@ -1,7 +1,7 @@
 name: douyin-presence-monitor
 services:
   monitor:
-    image: douyin-presence-monitor:0.1.0
+    image: douyin-presence-monitor:0.2.0
     build:
       context: ../..
       dockerfile: packaging/docker/Dockerfile
@@ -14,6 +14,7 @@ services:
       - no-new-privileges:true
     environment:
       DPM_HOME: /app
+      DPM_TELEGRAM_MENU: ${DPM_TELEGRAM_MENU:-0}
       TMPDIR: /app/tmp
     volumes:
       - type: bind

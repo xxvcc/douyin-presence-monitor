@@ -122,7 +122,8 @@ def _private_directory_fd(path):
                 raise
             os.close(fd)
             fd = child
-        os.fchmod(fd, 0o700)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise ValueError('log directory must be private (0700)')
         yield fd
     finally:
         os.close(fd)
@@ -177,6 +178,19 @@ def _writer_lock(directory_fd):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError('writer lock is not a regular file')
         fcntl.flock(fd, fcntl.LOCK_EX)
+        info = os.fstat(fd)
+        if info.st_nlink == 2:
+            # A writer may have died after publishing the lock but before
+            # removing its staging name. Only this exact inode/name is ours.
+            for name in os.listdir(directory_fd):
+                if re.fullmatch(r'\.writer-stage-[0-9a-f]{32}', name):
+                    try:
+                        stage = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if os.path.samestat(stage, info):
+                        os.unlink(name, dir_fd=directory_fd)
+                        break
         _owned_private(fd, directory_fd)
         yield
     finally:
@@ -279,7 +293,7 @@ class _JSONHandler(logging.Handler):
         files = self._files(directory_fd)
         cutoff = now - timedelta(days=self.retention_days).total_seconds()
         for name, info in files:
-            if '.log.' in name and info.st_mtime < cutoff:
+            if info.st_mtime < cutoff:
                 os.unlink(name, dir_fd=directory_fd)
         files = sorted(self._files(directory_fd), key=lambda pair: (pair[1].st_mtime_ns, pair[0]))
         total = sum(info.st_size for _, info in files)
@@ -376,62 +390,149 @@ def setup_logging(log_dir, *, secrets=(), retention_days=14, max_bytes=10485760,
         return logger
 
 
-def read_logs(log_dir, *, stream='app', level=None, target=None, since=None, limit=100):
-    """Read the newest matching records in chronological order, including rotations.
+def prune_logs(now):
+    """Enforce retention during idle maintenance, even with no new log records."""
+    for handler in logging.getLogger('douyin_monitor').handlers:
+        if isinstance(handler, _JSONHandler):
+            handler.acquire()
+            try:
+                with _private_directory_fd(handler.directory) as fd, _writer_lock(fd):
+                    handler._prune(now, fd)
+            except (OSError, ValueError):
+                handler._fallback({'level': 'WARNING', 'message': 'log_retention_failed'})
+            finally:
+                handler.release()
 
-    Invalid/incomplete lines are skipped; readers can race safely with rotation.
-    A missing directory returns an empty list. Results are bounded to 10,000.
-    """
-    if stream not in _STREAMS:
-        raise ValueError('stream must be app, error or audit')
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000:
-        raise ValueError('limit must be between 1 and 10000')
-    minimum = _level(level) if level is not None else None
-    cutoff = _since(since)
-    directory = managed_path(log_dir)
-    if directory.is_symlink():
-        raise ValueError('log directory must not be a symlink')
+
+def _matching_line(line, minimum, target, cutoff):
     try:
-        paths = []
-        for p in directory.iterdir():
-            if _OWN_FILE.fullmatch(p.name) and p.name.startswith(stream + '.log'):
-                try:
-                    info = p.lstat()
-                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        paths.append((info.st_mtime_ns, p.name, p))
-                except FileNotFoundError:
-                    continue
-    except FileNotFoundError:
-        return []
-    result = []
-    sequence = 0
-    for _, _, path in sorted(paths):
+        item = json.loads(line)
+        if not isinstance(item, dict) or 'timestamp' not in item:
+            return None
+        if minimum is not None and _level(item.get('level', 'NOTSET')) < minimum:
+            return None
+        fields = item.get('fields', {})
+        if target is not None and (not isinstance(fields, dict) or fields.get('target') != target):
+            return None
+        stamp = _since(item['timestamp'])
+        if stamp is not None and (cutoff is None or stamp >= cutoff):
+            return stamp, item
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+class _LogReader:
+    """Track sealed archives by name and pin the live inode across rotations."""
+
+    def __init__(self, log_dir, stream, level, target, since, limit):
+        if stream not in _STREAMS:
+            raise ValueError('stream must be app, error or audit')
+        if type(limit) is not int or not 1 <= limit <= 10000:
+            raise ValueError('limit must be between 1 and 10000')
+        self.directory = managed_path(log_dir)
+        self.name = stream + '.log'
+        self.filters = (_level(level) if level is not None else None, target, _since(since))
+        self.archives = set()
+        self.active = None
+
+    def close(self):
+        if self.active is not None:
+            self.active.close()
+            self.active = None
+
+    def _open(self, path):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            continue
-        with os.fdopen(fd, 'r', encoding='utf-8', errors='replace') as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                continue
-            for line in file:
-                try:
-                    item = json.loads(line)
-                    if not isinstance(item, dict) or 'timestamp' not in item:
-                        continue
-                    if minimum is not None and _level(item.get('level', 'NOTSET')) < minimum:
-                        continue
-                    fields = item.get('fields', {})
-                    if target is not None and (not isinstance(fields, dict) or fields.get('target') != target):
-                        continue
-                    stamp = _since(item['timestamp'])
-                    if stamp is None or (cutoff is not None and stamp < cutoff):
-                        continue
-                    sequence += 1
-                    candidate = (stamp, sequence, item)
-                    if len(result) < limit:
-                        heapq.heappush(result, candidate)
-                    elif candidate[:2] > result[0][:2]:
-                        heapq.heapreplace(result, candidate)
-                except (ValueError, TypeError, OverflowError):
+            return None
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                return None
+            raise
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, 'rb')
+
+    def _records(self, file):
+        # Limit this pass to a snapshot of the file size. An active writer
+        # cannot delay the initial tail indefinitely or expose a partial line.
+        end = os.fstat(file.fileno()).st_size
+        if file.tell() > end:
+            file.seek(0)
+        while file.tell() < end:
+            start = file.tell()
+            line = file.readline(end - start)
+            if not line.endswith(b'\n'):
+                file.seek(start)
+                return
+            record = _matching_line(line, *self.filters)
+            if record is not None:
+                yield record
+
+    def records(self):
+        if self.directory.is_symlink():
+            raise ValueError('log directory must not be a symlink')
+        # Open the current file before listing archives. If it rotates during
+        # discovery its descriptor remains readable and is recognized below.
+        current = self._open(self.directory / self.name)
+        old = self.active
+        self.active = current
+        try:
+            if old is not None:
+                yield from self._records(old)
+                if current is not None and os.path.samestat(os.fstat(old.fileno()), os.fstat(current.fileno())):
+                    current.seek(old.tell())
+            try:
+                names = {p.name for p in self.directory.iterdir()
+                         if p.name.startswith(self.name + '.') and _OWN_FILE.fullmatch(p.name)}
+            except FileNotFoundError:
+                names = set()
+            self.archives.intersection_update(names)
+            pinned = [os.fstat(f.fileno()) for f in (old, current) if f is not None]
+            # Archive names carry the UTC rotation timestamp.
+            for name in sorted(names - self.archives):
+                archive = self._open(self.directory / name)
+                if archive is None:
                     continue
-    return [item for _, _, item in sorted(result)]
+                with archive:
+                    info = os.fstat(archive.fileno())
+                    if not any(os.path.samestat(info, previous) for previous in pinned):
+                        yield from self._records(archive)
+                self.archives.add(name)
+            if current is not None:
+                yield from self._records(current)
+        finally:
+            if old is not None:
+                old.close()
+
+
+def _initial_records(reader, limit):
+    # Sequence is the tie breaker for equal timestamps, including duplicate rows.
+    newest = heapq.nlargest(limit, enumerate(reader.records()),
+                            key=lambda entry: (entry[1][0], entry[0]))
+    return [item for _, (_, item) in reversed(newest)]
+
+
+def read_logs(log_dir, *, stream='app', level=None, target=None, since=None, limit=100):
+    """Read the newest matching records in chronological order, including rotations."""
+    reader = _LogReader(log_dir, stream, level, target, since, limit)
+    try:
+        return _initial_records(reader, limit)
+    finally:
+        reader.close()
+
+
+def follow_logs(log_dir, *, stream='app', level=None, target=None, since=None, limit=100):
+    """Apply limit to the initial tail, then stream each new matching record."""
+    reader = _LogReader(log_dir, stream, level, target, since, limit)
+    try:
+        yield from _initial_records(reader, limit)
+        while True:
+            time.sleep(1)
+            for _, item in reader.records():
+                yield item
+    finally:
+        reader.close()

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from douyin_monitor import cli
 from douyin_monitor.config import atomic_write_config, load_config
+from douyin_monitor.credentials import atomic_private_write
 from douyin_monitor.management import change_outbox, mutate_config, revision
 
 CFG = {'observer_uid': '123', 'target': 'MS4wLjABAAAA_FIXTURE', 'label': 'fixture', 'chat_id': 1}
@@ -60,7 +61,7 @@ class CLITests(unittest.TestCase):
     def test_version(self):
         result = self.subprocess('--version')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), '0.1.0')
+        self.assertEqual(result.stdout.strip(), '0.2.0')
 
     def test_real_subprocess_help_and_config(self):
         result = self.subprocess('--help')
@@ -129,7 +130,8 @@ class CLITests(unittest.TestCase):
         maintenance = types.SimpleNamespace(export_data=lambda *a, **kw: calls.append(('export', kw)) or {'rows': 0})
         with patch.dict(sys.modules, {'douyin_monitor.runtime': runtime, 'douyin_monitor.maintenance': maintenance}):
             self.assertEqual(self.call('run', '--once', '--no-notify')[0], 0)
-            self.assertEqual(calls[0], ('run', {'once': True, 'no_notify': True, 'config_path': str(self.config)}))
+            self.assertEqual(calls[0], ('run', {'once': True, 'no_notify': True, 'config_path': str(self.config),
+                                                'telegram_menu': False}))
             self.assertEqual(self.call('probe')[0], 0)
             self.assertEqual(self.call('export', '--format', 'json', '--output', str(self.root/'out.json'))[0], 0)
 
@@ -162,6 +164,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(self.config.is_file())
         self.assertEqual(load_config(self.config)['observer_uid'], '123')
+        self.assertEqual(load_config(self.config)['notification_bot_id'], '100')
         self.assertEqual((self.root/'credentials'/'douyin_session').read_text(), 'a'*32+'\n')
         self.assertEqual((self.root/'credentials'/'telegram_token').stat().st_mode & 0o777, 0o600)
         self.assertEqual(len(calls), 1)
@@ -171,6 +174,46 @@ class CLITests(unittest.TestCase):
         with patch.object(cli, 'require_tty'), patch.object(cli, 'prompt_secret') as prompt:
             self.assertNotEqual(self.call('init')[0], 0)
             prompt.assert_not_called()
+
+    def test_recovery_appearing_during_init_prevents_the_consented_send(self):
+        self.config.unlink()
+        self.state.mkdir()
+        def consent():
+            (self.state/'init-recovery.json').write_text('{}')
+        with patch.object(cli, 'require_tty'), patch.object(cli, '_consent', side_effect=consent), \
+                patch.object(cli, 'prompt_secret', side_effect=['a'*32, '100:TEST']), \
+                patch('builtins.input', side_effect=['yes', CFG['target'], 'fixture', '1', '', '']), \
+                patch('douyin_monitor.transport.DouyinClient') as client, \
+                patch.object(cli, '_verified_bot', return_value=(object(), '100')), \
+                patch.object(cli, '_send_test') as send:
+            client.return_value.identity.return_value = '123'
+            self.assertNotEqual(self.call('init')[0], 0)
+            send.assert_not_called()
+        self.assertFalse(self.config.exists())
+
+    def test_credential_update_uses_the_revision_of_the_parsed_config(self):
+        directory = self.root/'credentials'
+        directory.mkdir()
+        secret = directory/'douyin_session'
+        atomic_private_write(secret, 'a'*32)
+        original_open = Path.open
+        restored = False
+        def restore_after_open(path, *args, **kwargs):
+            nonlocal restored
+            file = original_open(path, *args, **kwargs)
+            if path == self.config and not restored:
+                # The open descriptor still yields the old config. Reopening
+                # its path for a separate revision would hash the replacement.
+                restored = True
+                atomic_write_config(self.config, {**CFG, 'observer_uid': '456'})
+            return file
+        with patch.object(Path, 'open', restore_after_open), patch.object(cli, 'require_tty'), \
+                patch.object(cli, 'prompt_secret', return_value='b'*32), \
+                patch('douyin_monitor.transport.DouyinClient') as client:
+            self.assertNotEqual(self.call('credentials', 'update')[0], 0)
+            client.return_value.verify_identity.assert_called_once_with(CFG['observer_uid'])
+        self.assertEqual(load_config(self.config)['observer_uid'], '456')
+        self.assertEqual(secret.read_text(), 'a'*32)
 
     def test_credentials_update_same_observer_and_revision(self):
         from douyin_monitor.credentials import atomic_private_write
@@ -242,7 +285,7 @@ class CLIIntegratedSubprocessTests(unittest.TestCase):
 
     def fixture(self):
         from douyin_monitor.storage import Store
-        from douyin_monitor.domain import State, Problem, advance
+        from douyin_monitor.domain import Observation, State, Problem, advance
         from douyin_monitor.config import target_config
         self.state.mkdir()
         cfg = load_config(self.config)
@@ -250,6 +293,9 @@ class CLIIntegratedSubprocessTests(unittest.TestCase):
         store.bind(cfg)
         store.bind_notification_bot('100')
         state = State()
+        # A silent baseline consumes an event ID without consuming an outbox ID.
+        baseline = advance(state, Observation(1791734980, 1791734990), None, 1791734990)
+        store.save(state, {'observed_at': 1791734990}, baseline, target_config(cfg, cfg['targets'][0]))
         events = advance(state, None, Problem('login_expired'), 1791735000)
         store.save(state, {'observed_at': 1791735000}, events, target_config(cfg, cfg['targets'][0]))
         row = store.pending(1791735000)[0]
@@ -289,6 +335,41 @@ class CLIIntegratedSubprocessTests(unittest.TestCase):
         result = self.subprocess(*self.flags, 'restore', str(backup))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(load_config(self.config)['poll_seconds'], 60)
+
+    def test_outbox_list_reports_actionable_ids_and_supports_a_read_only_cursor(self):
+        self.assertEqual(json.loads(self.call('outbox', 'list')[1]), [])
+        self.assertFalse(self.state.exists())
+        identifier = self.fixture()
+        with FixtureLock(self.state/'monitor.lock'):
+            code, out, _ = self.call('outbox', 'list', '--status', 'blocked', '--limit', '1')
+            self.assertEqual(code, 0)
+            row, = json.loads(out)
+            self.assertEqual(row['id'], identifier)
+            self.assertEqual(row['status'], 'blocked')
+            events = json.loads(self.call('events', '--limit', '1')[1])
+            self.assertEqual(row['event_id'], events[0]['id'])
+            self.assertNotEqual(row['id'], row['event_id'])
+            self.assertNotIn('payload', row)
+            self.assertEqual(json.loads(self.call('outbox', 'list', '--after-id', str(identifier))[1]), [])
+
+    def test_failed_bot_setup_preserves_blocked_sender_and_unverified_identity(self):
+        from douyin_monitor.domain import Problem
+        from douyin_monitor.storage import Store
+        self.state.mkdir()
+        db = Store(self.state/'monitor.sqlite3')
+        self.addCleanup(db.close)
+        db.bind(load_config(self.config))
+        db.block_notification_sender('100', Problem('http_error', permanent=True), 123)
+        before = db.notification_sender()
+        credentials = self.root/'credentials'
+        credentials.mkdir()
+        atomic_private_write(credentials/'telegram_token', '100:OLD')
+        with patch.object(cli, 'require_tty'), patch.object(cli, 'prompt_secret', return_value='200:NEW'), \
+                patch.object(cli, '_route_inputs', return_value={}), \
+                patch.object(cli, '_verified_bot', side_effect=Problem('network_timeout')):
+            self.assertNotEqual(self.call('notify', 'setup')[0], 0)
+        self.assertEqual(db.notification_sender(), before)
+        self.assertIsNone(db.db.execute("SELECT value FROM meta WHERE key='notification_bot'").fetchone())
 
     def test_notify_setup_real_storage_backup_and_immutable_history(self):
         from douyin_monitor.credentials import atomic_private_write

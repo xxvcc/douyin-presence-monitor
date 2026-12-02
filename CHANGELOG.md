@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+- Open the optional Telegram dashboard with `/menu` in the configured private
+  chat. Review collector health, target estimates, recent events and the delivery
+  queue. The menu uses outbound long polling and works with a dynamic public IP.
+- Browse today's sampling timeline and retained historical days for each target
+  in Beijing time. The timeline groups consecutive estimates and shows gaps.
+- Confirm changes to sampling intervals, inactivity and timeout thresholds, or
+  pause and resume configured targets. Changes survive restarts and are visible
+  in the CLI. Expired buttons prompt the user to select the setting again.
+- Preserve configuration permissions during restore and notification changes,
+  verify sender identity, and keep recovery material under the configuration
+  owner's control. Inspect undelivered notifications with `outbox list`.
+- Fix proxy routing for Telegram HTTPS requests, respect rate-limit retry times,
+  and maintain log rotation and history pruning while targets are paused.
 
 - Add offline `diagnostics` with Chinese text and `--json` output from existing
   schema-2 observations: timestamp advancement, time since an observed advance,
@@ -17,8 +31,6 @@
   backoff and paused targets; stale, stopped or stalled data is not current presence.
 - Reject stale/clock-invalid responses as unknown, not as a departure. Preserve
   polling/offline defaults, target scope, notification routes and schema 2.
-- No automatic collector restarts or new periodic health notifications; existing
-  history diagnostics and public v0.1.0 Release artifacts remain separate.
 
 ## 0.1.0
 

@@ -128,7 +128,7 @@ class LoggingTests(unittest.TestCase):
         self.assertEqual(o.read_logs(self.logs)[-1]['message'], 'recovered')
 
     def test_symlinks_and_invalid_read_arguments(self):
-        self.logs.mkdir()
+        self.logs.mkdir(mode=0o700)
         victim = self.root / 'victim'; victim.write_text('untouched')
         (self.logs / 'app.log').symlink_to(victim)
         logger = o.setup_logging(self.logs)

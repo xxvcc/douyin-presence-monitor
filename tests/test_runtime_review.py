@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core_helpers import canonical
 from douyin_monitor import runtime
@@ -65,6 +65,81 @@ class RuntimeReview(unittest.TestCase):
 
     def notices(self):
         return [e for e in reversed(list_events(self.path)) if e['payload'].get('notify')]
+
+    def test_menu_change_during_batch_applies_to_scheduler_and_survives_restart(self):
+        from douyin_monitor.menu_settings import apply_setting, effective_settings
+        db = self.store()
+        stop_events = []
+        worker_names = set()
+        seen = []
+
+        def maintain(worker, store):
+            worker_names.add(worker.name)
+            if worker.name == 'monitor-heartbeat':
+                stop_events.append(worker.args[1])
+
+        def presence(target):
+            seen.append(target)
+            _, rev = effective_settings(db.db, self.cfg)
+            for key, value in [('poll_seconds', 120), ('offline_after_seconds', 900)]:
+                _, rev = apply_setting(db.db, self.cfg, rev, key, value)
+            apply_setting(db.db, self.cfg, rev, 'enabled', False, target=B)
+            return Observation(time.time(), time.time())
+
+        original_mark = runtime.CollectorProgress.mark
+        metadata = {}
+        def mark(progress, phase, **kwargs):
+            original_mark(progress, phase, **kwargs)
+            if phase == 'waiting':
+                metadata.update(db.status()['runtime'])
+                stop_events[-1].set()
+
+        client = LocalCollector()
+        client.presence = presence
+        with patch.object(runtime.Worker, 'maintain', maintain), patch.object(
+            runtime.CollectorProgress, 'mark', mark), patch.object(runtime, 'DouyinClient', return_value=client):
+            self.assertEqual(runtime.run(self.cfg, self.root, self.state, self.root / 'logs', telegram_menu=True), 0)
+        self.assertIn('telegram-menu', worker_names)
+        self.assertEqual(seen, [A])
+        collector = metadata['collector']
+        self.assertEqual((collector['enabled_targets'], collector['poll_seconds']), ([A], 120))
+        self.assertAlmostEqual(collector['next_due_at'] - db.load(A).last_attempt_at, 120, places=2)
+        self.assertGreater(metadata['baseline_after'][A], db.load(A).last_success_at)
+        restarted = LocalCollector()
+        self.run_once(restarted)
+        self.assertEqual(restarted.seen, [A])
+        self.assertEqual(db.load(A).next_delay, 120)
+
+    def test_threshold_change_rebaselines_targets_in_backoff(self):
+        now = time.time()
+        db = self.store()
+        db.bind(self.cfg)
+        state = State(mode='unknown', reason='network_timeout', active_at=now-1200,
+                      server_at=now-10, last_success_at=now-10, last_attempt_at=now,
+                      next_delay=450, timeout_streak=1)
+        updated = {**self.cfg, 'offline_after_seconds': 900}
+        _, states, due = runtime._target_schedule(db, updated, {A: state}, now, reset=True)
+        self.assertEqual(due[A], now + 450)
+        self.assertEqual(states[A].timeout_streak, 1)
+        event, = runtime._advance(state, Observation(now+1, now+1), None, now+1, updated)
+        self.assertIsNone(event['previous_mode'])
+        self.assertFalse(event['notify'])
+
+    def test_menu_registration_requires_enabled_long_running_private_chat(self):
+        for chat, topic, once, quiet in [(1, None, True, False), (1, None, False, True),
+                                        (-1, None, False, False), (1, 2, False, False)]:
+            with self.subTest(chat=chat, topic=topic, once=once, quiet=quiet):
+                workers = []
+                def maintain(worker, db):
+                    workers.append(worker.name)
+                    if worker.name == 'monitor-heartbeat':
+                        worker.args[1].set()
+                cfg = {**self.cfg, 'chat_id': chat, 'thread_id': topic}
+                state = self.root / f'state-{chat}-{topic}-{once}-{quiet}'
+                with patch.object(runtime.Worker, 'maintain', maintain):
+                    runtime.run(cfg, self.root, state, self.root / 'logs', once=once,
+                                no_notify=quiet, telegram_menu=True)
+                self.assertNotIn('telegram-menu', workers)
 
     def test_config_pause_and_remove_between_initial_load_and_lock(self):
         for action in ('pause', 'remove'):
@@ -170,6 +245,105 @@ class RuntimeReview(unittest.TestCase):
         self.assertNotEqual(db.load_account().mode, 'unknown')
         self.assertEqual(db.load(A).reason, 'target_missing')
         self.assertFalse(any(e['scope'] == 'target' and e['kind'] == 'recovered' for e in notices))
+
+    def test_login_error_on_later_target_keeps_one_account_episode(self):
+        for _ in range(3):
+            self.run_once(LocalCollector(targets={B: 'login_expired'}))
+        self.assertEqual([e['kind'] for e in self.notices() if e['scope'] == 'account'], ['unknown'])
+        self.run_once(LocalCollector())
+        db = self.store()
+        rows = db.db.execute("""SELECT outbox.payload FROM outbox JOIN events ON events.id=outbox.event_id
+                                WHERE scope='account' ORDER BY outbox.id""").fetchall()
+        self.assertEqual(len(rows), 2)
+        texts = [json.loads(row[0])['text'] for row in rows]
+        self.assertIn('检查恢复时间', texts[1])
+        for text in texts:
+            for field in ('最后活跃', '最近活跃', '近期活跃'):
+                self.assertNotIn(field, text)
+        self.assertEqual(db.load_account().active_at, 0)
+
+    def test_probe_matches_collector_freshness(self):
+        now = time.time()
+        for age, mode in [(240, 'unknown'), (-61, 'unknown'), (0, 'recent')]:
+            with self.subTest(age=age):
+                client = LocalCollector()
+                client.presence = Mock(return_value=Observation(now - age, now - age))
+                with patch.object(runtime, 'DouyinClient', return_value=client):
+                    result = runtime.probe(self.cfg, self.root)['targets'][A]
+                self.run_once(client)
+                saved = self.store().load(A)
+                self.assertEqual((result['mode'], saved.mode), (mode, mode))
+                if mode == 'unknown':
+                    self.assertEqual(result['reason'], saved.reason)
+
+    def test_getme_honors_long_server_delay(self):
+        db = self.store()
+        db.bind(self.cfg)
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        client = Mock()
+        client.get_me.side_effect = Problem('rate_limited', retry_after=7200)
+        with patch.object(runtime, 'TelegramClient', return_value=client):
+            runtime.sender_loop(self.path, self.cfg, self.root, stop, threading.Event())
+        stop.wait.assert_called_once_with(7200)
+
+    def test_send_persists_long_server_delay_on_original_row(self):
+        db = self.store()
+        db.bind(self.cfg)
+        self.queue(db)
+        client = Mock()
+        client.get_me.return_value = {'id': 123}
+        client.send.side_effect = Problem('rate_limited', retry_after=7200)
+        started = time.time()
+        self.sender_pass(client)
+        row = db.db.execute('SELECT status,attempts,next_attempt FROM outbox').fetchone()
+        self.assertEqual((row['status'], row['attempts']), ('pending', 1))
+        self.assertGreaterEqual(row['next_attempt'], started + 7200)
+
+    def test_worker_recovers_after_start_and_store_open_failures(self):
+        db = self.store()
+        db.bind(self.cfg)
+        db.bind_notification_bot('123')
+        self.queue(db)
+        stop, fatal = threading.Event(), threading.Event()
+        bot = Mock()
+        bot.get_me.return_value = {'id': 123}
+        bot.send.side_effect = lambda payload: (stop.set() or 42)
+        worker = runtime.Worker('telegram-outbox', 'notification_worker', runtime.sender_loop,
+                                (self.path, self.cfg, self.root, stop, fatal))
+        with patch.object(runtime, 'WORKER_RETRY_SECONDS', 0), patch.object(runtime, 'TelegramClient', return_value=bot):
+            with patch.object(threading.Thread, 'start', side_effect=RuntimeError):
+                worker.maintain(db)
+            self.assertEqual(db.status()['runtime']['notification_worker'], 'retrying')
+            with patch.object(runtime, 'Store', side_effect=OSError):
+                worker.maintain(db)
+                worker.thread.join(2)
+            worker.maintain(db)
+            worker.thread.join(2)
+        self.assertTrue(stop.is_set())
+        self.assertFalse(worker.thread.is_alive())
+        self.assertEqual(db.status()['outbox'], {'sent': 1})
+
+    def test_paused_collector_prunes_history_and_preserves_unresolved_events(self):
+        db = self.store()
+        db.bind(self.cfg)
+        db.bind_notification_bot('123')
+        old = time.time() - 40 * 86400
+        target_cfg = {**self.cfg, **self.cfg['targets'][0]}
+        for n in range(4):
+            db.save(State(), {'observed_at': old + n}, [
+                {'kind': 'baseline', 'at': old + n, 'notify': True}], target_cfg)
+        first, second, third, fourth = db.pending(time.time())
+        db.mark_sent(first['id'], 16, old)
+        db.mark_failed(second['id'], 'http_error', old, 0, permanent=True)
+        with db.db:
+            db.db.execute("UPDATE outbox SET status='discarded' WHERE id=?", (third['id'],))
+        for target in self.cfg['targets']:
+            target['enabled'] = False
+        self.run_once(LocalCollector())
+        self.assertEqual(db.status()['samples'], 0)
+        self.assertEqual(db.status()['outbox'], {'blocked': 1, 'pending': 1})
+        self.assertEqual({e['id'] for e in list_events(self.path)}, {second['event_id'], fourth['event_id']})
 
     def test_legacy_copied_account_marker_does_not_emit_target_recovery(self):
         db = self.store()

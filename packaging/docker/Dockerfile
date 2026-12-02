@@ -10,10 +10,10 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TMPDIR=/app/tmp
 ENV DPM_HOME=/app PATH=/app/current/venv/bin:$PATH
 COPY --from=build /app/wheels /app/wheels
-RUN python -m venv --copies /app/releases/0.1.0/venv \
-    && /app/releases/0.1.0/venv/bin/pip install --no-index --no-cache-dir --no-deps /app/wheels/*.whl \
+RUN python -m venv --copies /app/releases/0.2.0/venv \
+    && /app/releases/0.2.0/venv/bin/pip install --no-index --no-cache-dir --no-deps /app/wheels/*.whl \
     && rm -rf /app/wheels \
-    && ln -s releases/0.1.0 /app/current \
+    && ln -s releases/0.2.0 /app/current \
     && mkdir -p /app/config /app/data /app/logs /app/backups /app/exports /app/tmp \
     && chown 10001:10001 /app/config /app/data /app/logs /app/backups /app/exports /app/tmp \
     && chmod 0700 /app/config /app/data /app/logs /app/backups /app/exports /app/tmp

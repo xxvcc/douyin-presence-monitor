@@ -11,6 +11,8 @@ import os
 import time
 from pathlib import Path
 
+from .config import sampling_gap_limit
+
 _PHASES = ('starting', 'identity', 'presence', 'commit', 'waiting', 'idle', 'stopped')
 _FIELDS = ('version', 'phase', 'updated_at', 'deadline_at', 'last_completed_at',
            'next_due_at', 'enabled_targets', 'active_target', 'poll_seconds', 'request_timeout')
@@ -153,7 +155,7 @@ def _collector(runtime, configured, now):
     return dict(out, healthy=True, status=phase, reason='')
 
 
-def _target(state, *, monitored, process, collector, runtime, now, poll_seconds):
+def _target(state, *, monitored, process, collector, runtime, now, poll_seconds, gap_limit, baseline_after=None):
     state = state if isinstance(state, dict) else {}
     mode = state.get('mode')
     mode = mode if isinstance(mode, str) and mode in _MODES else 'unknown'
@@ -164,9 +166,12 @@ def _target(state, *, monitored, process, collector, runtime, now, poll_seconds)
                                   'clock_anomaly': 'clock_anomaly'}.get(issue, 'unavailable'),
            'last_sample_age_seconds': _age(now, observed),
            'response_age_seconds': _age(now, server)}
+    awaiting_turn = (issue == 'stale_response' and gap_limit is not None
+                     and _budget(poll_seconds, 3) < out['last_sample_age_seconds'] <= gap_limit
+                     and not observation_issue(active, server, observed, now=observed, poll_seconds=poll_seconds))
     if monitored != 'enabled':
         reason = monitored
-    elif issue:
+    elif issue and not awaiting_turn:
         reason = issue
     elif not process['healthy']:
         reason = 'process_unhealthy'
@@ -175,8 +180,11 @@ def _target(state, *, monitored, process, collector, runtime, now, poll_seconds)
     elif mode not in ('recent', 'inactive'):
         reason = mode
     elif (collector['last_completed_at'] is None or observed < runtime['started_at']
+          or (_positive(baseline_after) and observed < baseline_after)
           or observed > collector['last_completed_at']):
         reason = 'awaiting_current_sample'
+    elif awaiting_turn:
+        reason = 'awaiting_scheduled_sample'
     else:
         reason = ''
         out['effective_mode'] = mode
@@ -210,14 +218,18 @@ def health_report(snapshot, cfg=None, *, now=None):
     if isinstance(configured, dict):
         targets |= configured.keys()
     poll = cfg.get('poll_seconds', raw.get('poll_seconds')) if isinstance(cfg, dict) else raw.get('poll_seconds')
+    gap_limit = sampling_gap_limit(poll, len(enabled)) if _budget(poll, 3) is not None else None
     records = {}
+    baselines = runtime.get('baseline_after')
+    baselines = baselines if isinstance(baselines, dict) else {}
     for key in sorted(targets):
         if isinstance(configured, dict):
             monitored = 'enabled' if configured.get(key) else 'paused' if key in configured else 'not_monitored'
         else:
             monitored = 'enabled' if key in enabled else 'not_monitored'
         records[key] = _target(states.get(key), monitored=monitored, process=process,
-                               collector=collector, runtime=runtime, now=now, poll_seconds=poll)
+                               collector=collector, runtime=runtime, now=now, poll_seconds=poll,
+                               gap_limit=gap_limit, baseline_after=baselines.get(key))
     return {'healthy': process['healthy'] and collector['healthy'],
             'process': process, 'collector': collector, 'targets': records}
 
@@ -229,9 +241,9 @@ def healthy(snapshot: dict, *, now: float | None = None) -> bool:
 def main() -> int:
     try:
         from .paths import installation_root
-        from .storage import status_snapshot
+        from .storage import health_snapshot
         state_dir = Path(os.environ.get("DPM_STATE_DIR", str(installation_root() / "data")))
-        result = healthy(status_snapshot(state_dir / "monitor.sqlite3"))
+        result = healthy(health_snapshot(state_dir / "monitor.sqlite3"))
     except Exception:  # noqa: BLE001 -- health probes fail closed without exposing errors
         # Never echo exception text from paths, SQLite or network-adjacent objects.
         result = False

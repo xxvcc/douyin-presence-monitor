@@ -1,6 +1,7 @@
 """Strict, secret-free schema v2 configuration; v1 is normalized in memory."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -19,6 +20,12 @@ DEFAULTS = {
 # Only these keys may be edited through config set. Routes require notify setup.
 SAFE_RULES = frozenset(DEFAULTS) - {'thread_id', 'telegram_proxy'}
 TARGET_RE = re.compile(r'[A-Za-z0-9_-]{10,300}')
+REQUEST_SPACING = 1.0
+
+
+def sampling_gap_limit(poll_seconds, enabled_count):
+    """Allow three achievable serial polling cycles between observations."""
+    return max(90, 3 * poll_seconds, 3 * REQUEST_SPACING * enabled_count)
 
 
 def parse_target(value: str) -> str:
@@ -63,7 +70,8 @@ def _proxy(value):
 def validate_config(data: dict) -> dict:
     if type(data) is not dict:
         raise ValueError('configuration must be an object')
-    allowed = set(DEFAULTS) | {'schema_version', 'observer_uid', 'targets', 'target', 'label', 'chat_id'}
+    allowed = set(DEFAULTS) | {'schema_version', 'observer_uid', 'targets', 'target', 'label',
+                               'chat_id', 'notification_bot_id'}
     if set(data) - allowed:
         # Never echo unknown names: a pasted token may be an object key.
         raise ValueError('unknown configuration key')
@@ -100,6 +108,10 @@ def validate_config(data: dict) -> dict:
         normalized.append(dict(target))
     if not isinstance(cfg.get('observer_uid'), str) or not re.fullmatch(r'[1-9][0-9]{0,29}', cfg['observer_uid']):
         raise ValueError('invalid observer_uid')
+    if 'notification_bot_id' in cfg:
+        bot_id = cfg['notification_bot_id']
+        if not isinstance(bot_id, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', bot_id):
+            raise ValueError('invalid notification bot identity')
     if type(cfg.get('chat_id')) is not int or not 0 < abs(cfg['chat_id']) < 2**63:
         raise ValueError('invalid chat_id')
     if cfg['thread_id'] is not None and (type(cfg['thread_id']) is not int or not 0 < cfg['thread_id'] < 2**63):
@@ -130,16 +142,30 @@ def _unique_object(pairs):
     return result
 
 
-def load_config(path) -> dict:
+def _config_bytes(path):
+    with Path(path).open('rb') as source:
+        raw = source.read(1048577)
+    if len(raw) > 1048576:
+        raise ValueError('configuration too large')
+    return raw
+
+
+def _parse_config(raw):
     try:
-        with Path(path).open(encoding='utf-8') as source:
-            text = source.read(1048577)
-        if len(text) > 1048576:
-            raise ValueError('configuration too large')
-        data = json.loads(text, object_pairs_hook=_unique_object)
+        data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError('invalid configuration JSON') from None
     return validate_config(data)
+
+
+def load_config(path) -> dict:
+    return _parse_config(_config_bytes(path))
+
+
+def load_config_revision(path):
+    """Pair the validated configuration with the digest of the very same bytes."""
+    raw = _config_bytes(path)
+    return _parse_config(raw), hashlib.sha256(raw).hexdigest()
 
 
 def target_config(cfg, target: dict) -> dict:

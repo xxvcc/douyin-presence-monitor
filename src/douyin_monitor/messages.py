@@ -36,6 +36,9 @@ def render_event(event, s, cfg):
               'started':('📡','监测已启动'),'baseline':('📍','监测基线'),
               'preview':('🎨','通知排版预览')}
     icon,title=headings.get(kind,('📡','抖音监测通知'))
+    account = event.get('scope') == 'account'
+    if account:
+        title = '观察账号检查恢复' if kind == 'recovered' else '观察账号检查异常'
     lines=[f'{icon} <b>{title}</b>',f"<b>{escape(cfg['label'])}</b>"]
     if kind=='preview': lines += ['<blockquote>仅预览当前记录，不是新的状态事件。</blockquote>']
     if kind=='unknown':
@@ -46,13 +49,22 @@ def render_event(event, s, cfg):
         if event['reason']=='network_timeout' and count:
             lines.append(f'连续超时　<b>{int(count)} 次</b>')
         if event.get('detail'): lines.append(f'详情　<code>{escape(event["detail"])}</code>')
-        lines += ['', '<b>最近记录</b>',
-                  f'最后活跃　<code>{stamp(s.active_at)}</code>',
-                  f'成功查询　<code>{stamp(s.last_success_at)}</code>',
+        lines += ['', '<b>最近记录</b>']
+        if account:
+            lines.append(f'最近成功检查　<code>{stamp(s.last_success_at)}</code>')
+        else:
+            lines += [f'最后活跃　<code>{stamp(s.active_at)}</code>',
+                      f'成功查询　<code>{stamp(s.last_success_at)}</code>']
+        lines += [
                   f'发现异常　<code>{stamp(event["at"])}</code>',
                   '', '<b>后续处理</b>',
                   f'约 <b>{duration_label(s.next_delay)}</b>后重试，恢复后通知。',
                   '<i>本次不判定下线；同一原因持续出现不重复提醒。</i>']
+    elif account:
+        lines += ['', f'检查恢复时间　<code>{stamp(event["at"])}</code>',
+                  '观察账号已通过检查。']
+        if event.get('reason') in REASONS:
+            lines.append('此前异常：' + escape(REASONS[event['reason']][0]))
     else:
         clock_label='预览时间' if kind=='preview' else '检测时间'
         lines += ['', '<b>时间记录</b>',

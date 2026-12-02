@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import time
 
+from .credentials import fsync_directory
 from .domain import State, REASONS, numeric
 from .messages import render_event, telegram_payload
 
@@ -40,6 +42,8 @@ _SCHEMA = (
 
 _INDEXES = (
     'CREATE INDEX IF NOT EXISTS observations_time ON observations(observed_at)',
+    'CREATE INDEX IF NOT EXISTS observations_target_id ON observations(target,id)',
+    'CREATE INDEX IF NOT EXISTS observations_target_time ON observations(target,observed_at)',
     'CREATE INDEX IF NOT EXISTS events_time ON events(created_at)',
     'CREATE INDEX IF NOT EXISTS events_target ON events(target,id)',
     'CREATE INDEX IF NOT EXISTS outbox_queue ON outbox(status,id)',
@@ -121,18 +125,21 @@ def _readonly(path):
     return db
 
 
+def _target_states(db, version):
+    if version == 2:
+        return {r['target']: dataclasses.asdict(_state(r['payload'])) for r in db.execute('SELECT * FROM state')}
+    binding = json.loads(_meta(db, 'binding', '{}'))
+    row = db.execute('SELECT payload FROM state WHERE id=1').fetchone()
+    return {binding.get('target', ''): dataclasses.asdict(_state(row[0]))} if row else {}
+
+
 def _status(db, cfg=None):
     version = _schema(db)
     runtime = json.loads(_meta(db, 'runtime', '{}'))
     runtime = {'heartbeat_at': None, 'started_at': None, 'stopped_at': None, 'pid': None, 'status': 'stopped', **runtime}
     heartbeat = runtime.get('heartbeat_at')
     runtime['stale'] = runtime['status'] == 'running' and (not heartbeat or time.time() - heartbeat > 90)
-    if version == 2:
-        targets = {r['target']: dataclasses.asdict(_state(r['payload'])) for r in db.execute('SELECT * FROM state')}
-    else:
-        binding = json.loads(_meta(db, 'binding', '{}'))
-        row = db.execute('SELECT payload FROM state WHERE id=1').fetchone()
-        targets = {binding.get('target', ''): dataclasses.asdict(_state(row[0]))} if row else {}
+    targets = _target_states(db, version)
     if cfg:
         for target in cfg.get('targets', []):
             value = targets.setdefault(target['target'], dataclasses.asdict(State()))
@@ -143,6 +150,21 @@ def _status(db, cfg=None):
             'outbox': dict(db.execute('SELECT status,count(*) FROM outbox GROUP BY status').fetchall()),
             'samples': samples, 'total_samples': int(_meta(db, 'total_samples', samples)), 'runtime': runtime,
             'sender': json.loads(_meta(db, 'notification_sender', '{"status":"ready"}'))}
+
+
+def health_snapshot(path, *, include_targets=False):
+    """Read runtime metadata and optionally the last persisted state per target."""
+    db = _readonly(path)
+    if db is None:
+        return {}
+    try:
+        result = {'runtime': json.loads(_meta(db, 'runtime', '{}'))}
+        if include_targets:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            result['targets'] = _target_states(db, version)
+        return result
+    finally:
+        db.close()
 
 
 def status_snapshot(path, cfg=None):
@@ -182,25 +204,81 @@ def list_events(path, *, target=None, since=None, limit=100):
         db.close()
 
 
+def list_outbox(path, *, status=None, limit=100, after_id=0):
+    if type(limit) is not int or not 1 <= limit <= 10000:
+        raise ValueError('invalid queue limit')
+    if type(after_id) is not int or not 0 <= after_id < 2**63:
+        raise ValueError('invalid queue cursor')
+    if status not in (None, 'pending', 'blocked', 'sent', 'discarded'):
+        raise ValueError('invalid queue status')
+    db = _readonly(path)
+    if db is None:
+        return []
+    try:
+        condition = "status IN ('pending','blocked')" if status is None else 'status=?'
+        params = (after_id, limit) if status is None else (after_id, status, limit)
+        query = ('SELECT id,event_id,status,attempts,next_attempt,last_error FROM outbox '
+                 f'WHERE id>? AND {condition} ORDER BY id LIMIT ?')
+        return [dict(row) for row in db.execute(query, params)]
+    finally:
+        db.close()
+
+
+def _create_database(path):
+    """Publish only a fully committed SQLite file, without replacing a concurrent creator."""
+    if any(os.path.lexists(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
+        if path.exists():
+            return  # Another creator already published and opened the database.
+        raise ValueError('orphaned SQLite sidecars prevent creating a replacement database')
+    fd, name = tempfile.mkstemp(prefix=f'.{path.name}.creating-', dir=path.parent)
+    staged = Path(name)
+    try:
+        os.close(fd)
+        db = sqlite3.connect(staged)
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                for sql in _SCHEMA:
+                    db.execute(sql)
+                db.execute('PRAGMA user_version=2')
+        finally:
+            db.close()
+        try:
+            os.link(staged, path)
+        except FileExistsError:
+            pass
+    finally:
+        staged.unlink(missing_ok=True)
+    fsync_directory(path.parent)
+
+
 class Store:
     def __init__(self, path):
         path = Path(path)
         if path.is_symlink():
             raise ValueError('database symlink refused')
-        new = not path.exists()
-        if new:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-        self.db = sqlite3.connect(path, timeout=10)
+        if not path.exists():
+            _create_database(path)
+        if path.is_symlink():
+            raise ValueError('database symlink refused')
+        # A process can stop between publishing the inode and removing its
+        # private staging name. Maintenance requires the DB to have one link.
+        info = path.lstat()
+        if info.st_nlink == 2:
+            for candidate in path.parent.iterdir():
+                if not candidate.name.startswith(f'.{path.name}.creating-'):
+                    continue
+                try:
+                    if os.path.samestat(info, candidate.lstat()):
+                        candidate.unlink(missing_ok=True)
+                        fsync_directory(path.parent)
+                        break
+                except FileNotFoundError:
+                    continue
+        self.db = sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True, timeout=10)
         self.db.row_factory = sqlite3.Row
         self._closed = False
         try:
-            if new:
-                with self.db:
-                    self.db.execute('BEGIN IMMEDIATE')
-                    for sql in _SCHEMA:
-                        self.db.execute(sql)
-                    self.db.execute('PRAGMA user_version=2')
             self.version = _schema(self.db)
             # Do not mutate legacy before bind verifies and migrates transactionally.
             if self.version == 2:
@@ -215,19 +293,31 @@ class Store:
             self.db.close()
             self._closed = True
 
+    def check_binding(self, cfg):
+        raw = _meta(self.db, 'binding')
+        old = json.loads(raw) if raw else None
+        if old and any(old.get(k) != v for k, v in _binding(cfg).items()):
+            raise ValueError('database binding mismatch; explicit migration required')
+        if self.version != 2 and (not old or old.get('target') not in {t['target'] for t in cfg.get('targets', [])}):
+            raise ValueError('legacy database target binding mismatch')
+        if 'notification_bot_id' in cfg:
+            self.check_notification_bot(cfg['notification_bot_id'])
+        return old
+
     def bind(self, cfg):
+        from .menu_settings import reconcile_settings
         expected = _binding(cfg)
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            existing = _meta(self.db, 'binding')
-            old = json.loads(existing) if existing else None
-            if old and any(old.get(k) != v for k, v in expected.items()):
-                raise ValueError('database binding mismatch; explicit migration required')
+            old = self.check_binding(cfg)
             if self.version != 2:
-                if not old or old.get('target') not in {t['target'] for t in cfg.get('targets', [])}:
-                    raise ValueError('legacy database target binding mismatch')
                 self._migrate(old['target'])
+            if 'notification_bot_id' in cfg:
+                # An identity already verified by init/notify setup binds even an
+                # offline first collection. Sender authentication still runs getMe.
+                _put(self.db, 'notification_bot', cfg['notification_bot_id'])
             _put(self.db, 'binding', json.dumps(expected, sort_keys=True))
+            reconcile_settings(self.db, cfg)
             for sql in _INDEXES:
                 self.db.execute(sql)
         self.version = 2
@@ -305,6 +395,7 @@ class Store:
             _put(self.db, 'notification_sender', json.dumps({'status': 'ready'}))
 
     def rebind_notifications(self, cfg, bot_id):
+        from .menu_settings import reset_settings
         if not re.fullmatch(r'[1-9][0-9]*', str(bot_id)):
             raise ValueError('invalid bot identity')
         with self.db:
@@ -316,6 +407,7 @@ class Store:
             _put(self.db, 'binding', json.dumps(_binding(cfg), sort_keys=True))
             _put(self.db, 'notification_bot', str(bot_id))
             _put(self.db, 'notification_sender', json.dumps({'status': 'ready'}))
+            reset_settings(self.db, cfg)
             self.db.execute("DELETE FROM meta WHERE key='announced' OR key LIKE 'announced:%'")
 
     def load(self, target):
@@ -347,7 +439,7 @@ class Store:
             cur = self.db.execute('INSERT INTO events(id,created_at,kind,payload,target,scope) VALUES(?,?,?,?,?,?)',
                                   (self._next_id('events'), now, event['kind'], json.dumps(record), target, scope))
             if event.get('notify'):
-                payload = telegram_payload(cfg, render_event({**event, 'id': cur.lastrowid}, state, cfg), html=True)
+                payload = telegram_payload(cfg, render_event({**event, 'id': cur.lastrowid, 'scope': scope}, state, cfg), html=True)
                 blocked = self.notification_sender().get('status') == 'blocked'
                 self.db.execute('INSERT INTO outbox(id,event_id,payload,created_at,next_attempt,bot_id,status,last_error) VALUES(?,?,?,?,?,?,?,?)',
                                 (self._next_id('outbox'), cur.lastrowid, json.dumps(payload, ensure_ascii=False), now, now,
@@ -370,10 +462,17 @@ class Store:
             self.db.execute('INSERT INTO observations(observed_at,payload,target) VALUES(?,?,?)', (now, json.dumps(observation), target))
             _put(self.db, 'total_samples', int(_meta(self.db, 'total_samples', 0)) + 1)
             self._events(state, events, cfg, now)
-            cutoff = now - retention_days * 86400
-            self.db.execute('DELETE FROM observations WHERE observed_at<?', (cutoff,))
-            self.db.execute("DELETE FROM outbox WHERE status IN ('sent','discarded') AND created_at<?", (cutoff,))
-            self.db.execute('DELETE FROM events WHERE created_at<? AND id NOT IN (SELECT event_id FROM outbox)', (cutoff,))
+            self._prune(now, retention_days)
+
+    def _prune(self, now, retention_days):
+        cutoff = now - retention_days * 86400
+        self.db.execute('DELETE FROM observations WHERE observed_at<?', (cutoff,))
+        self.db.execute("DELETE FROM outbox WHERE status IN ('sent','discarded') AND created_at<?", (cutoff,))
+        self.db.execute('DELETE FROM events WHERE created_at<? AND id NOT IN (SELECT event_id FROM outbox)', (cutoff,))
+
+    def prune_history(self, now, retention_days):
+        with self.db:
+            self._prune(now, retention_days)
 
     def load_account(self):
         return _guarded_state(self.db, _meta(self.db, 'account_state', '{}'), 'comparison_unconfirmed:account')

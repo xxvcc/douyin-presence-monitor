@@ -162,6 +162,13 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(m.retry_delay('network_timeout',9,30),300)
         self.assertEqual(m.retry_delay('login_expired',1,30),600)
         self.assertGreaterEqual(m.retry_delay('rate_limited',1,30,180),180)
+    def test_long_polling_interval_remains_a_lower_bound_on_error(self):
+        for poll in (3600, 86400):
+            for code in ('dns_failure', 'network_timeout', 'rate_limited', 'login_expired'):
+                for failures in (1, 3, 8):
+                    with self.subTest(poll=poll, code=code, failures=failures):
+                        self.assertGreaterEqual(m.retry_delay(code, failures, poll), poll)
+        self.assertEqual(m.retry_delay('rate_limited', 5, 3600, 7200), 7200)
     def test_message_flags_explicit(self):
         p=m.telegram_payload({'chat_id':1,'thread_id':2},'test')
         self.assertFalse(p['disable_notification']); self.assertTrue(p['protect_content'])

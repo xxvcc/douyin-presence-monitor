@@ -13,29 +13,71 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 import unicodedata
 import uuid
 
 from .config import atomic_write_config, load_config, validate_config
-from .credentials import atomic_private_write, ensure_plain_path, fsync_directory, validate_telegram_token
+from .credentials import _atomic_write, atomic_private_write, ensure_plain_path, fsync_directory, validate_telegram_token
 
 RECOVERY_MARKER = 'notification-recovery.json'
 RESTORE_MARKER = '.monitor.sqlite3.dpm-restore.json'
 
 
 def revision(path):
-    path = ensure_plain_path(path)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    from .maintenance import _hash
+    return _hash(ensure_plain_path(path))['sha256']
 
 
-def assert_no_recovery(state_dir, *, allow_restore=False):
-    names = (RECOVERY_MARKER, 'init-recovery.json', 'restore-recovery.json')
+def recovery_pending(state_dir, *, config_path=None, allow_restore=False):
+    names = [RECOVERY_MARKER, 'init-recovery.json', 'restore-recovery.json']
     if not allow_restore:
-        names += (RESTORE_MARKER,)
-    for name in names:
-        if (Path(state_dir)/name).exists() or (Path(state_dir)/name).is_symlink():
-            raise ValueError('unresolved recovery marker; recover before running or changing configuration')
+        names.append(RESTORE_MARKER)
+    directories = {Path(state_dir)}
+    if config_path is not None:
+        directories.add(Path(config_path).absolute().parent)
+    return any(os.path.lexists(directory/name) for directory in directories for name in names)
+
+
+def assert_no_recovery(state_dir, *, config_path=None, allow_restore=False):
+    if recovery_pending(state_dir, config_path=config_path, allow_restore=allow_restore):
+        raise ValueError('unresolved recovery marker; recover before running or changing configuration')
+
+
+def trusted_recovery_directory(path):
+    """Verify that another OS principal cannot replace or edit the journal."""
+    path = Path(path).absolute()
+    owners = (0, os.geteuid())
+    for component in (path, *path.parents):
+        info = component.lstat()
+        # A sticky shared ancestor such as /tmp protects an owned child entry.
+        sticky_ancestor = component != path and bool(info.st_mode & stat.S_ISVTX)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                or (info.st_mode & 0o022 and not sticky_ancestor)):
+            raise ValueError('administrator-controlled recovery directory required')
+    return path
+
+
+def recovery_marker(config_path, state_dir, name):
+    """New journals live with config. Read a legacy journal only in a trusted tree."""
+    current = trusted_recovery_directory(Path(config_path).parent) / name
+    legacy = Path(state_dir).absolute() / name
+    if legacy != current and os.path.lexists(legacy):
+        if os.path.lexists(current):
+            raise ValueError('conflicting recovery markers')
+        trusted_recovery_directory(legacy.parent)
+        return legacy
+    return current
+
+
+def trusted_recovery_file(path):
+    path = ensure_plain_path(path)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022):
+        raise ValueError('unsafe recovery file')
+    return path
 
 
 def private_directory(path):
@@ -57,19 +99,25 @@ def mutation_lock(state_dir):
 
 
 def mutate_config(config_path, state_dir, transform, expected_revision=None):
+    from .menu_settings import effective_settings, local_settings_database, reset_settings
     expected_revision = expected_revision or revision(config_path)
     with mutation_lock(state_dir):
-        assert_no_recovery(state_dir)
+        assert_no_recovery(state_dir, config_path=config_path)
         if revision(config_path) != expected_revision:
             raise ValueError('concurrent configuration modification')
         cfg = load_config(config_path)
-        updated = validate_config(transform(cfg))
-        if updated['observer_uid'] != cfg['observer_uid'] or any(updated[k] != cfg[k] for k in ('chat_id', 'thread_id', 'telegram_proxy')):
-            raise ValueError('identity and route changes require explicit migration')
-        if revision(config_path) != expected_revision:
-            raise ValueError('concurrent configuration modification')
-        atomic_write_config(config_path, updated)
-        return updated
+        with local_settings_database(Path(state_dir)/'monitor.sqlite3') as db:
+            effective = effective_settings(db, cfg)[0] if db is not None else cfg
+            updated = validate_config(transform({**effective, 'targets': [dict(t) for t in effective['targets']]}))
+            if any(updated.get(k) != cfg.get(k) for k in
+                   ('observer_uid', 'chat_id', 'thread_id', 'telegram_proxy', 'notification_bot_id')):
+                raise ValueError('identity and route changes require explicit migration')
+            if revision(config_path) != expected_revision:
+                raise ValueError('concurrent configuration modification')
+            if db is not None:
+                reset_settings(db, updated)
+            atomic_write_config(config_path, updated)
+            return updated
 
 
 def change_outbox(connection, identifier, action, reason=None):
@@ -105,31 +153,6 @@ def change_outbox(connection, identifier, action, reason=None):
     return audit
 
 
-def prepare_restore(config_path, db_path, state_dir):
-    """Close/checkpoint stale WAL safely for an explicit stopped-service restore.
-
-    Read-only SQLite readers can leave empty sidecars after they exit. Never
-    unlink them by guesswork: SQLite must checkpoint and remove its own files.
-    A busy checkpoint or surviving connection fails closed in maintenance.
-    Caller verifies the backup first; maintenance reacquires the same lock for
-    the actual restore, so a service starting between phases still blocks it.
-    """
-    with mutation_lock(state_dir):
-        assert_no_recovery(state_dir, allow_restore=True)
-        private_directory(Path(config_path).parent)
-        db_path = ensure_plain_path(db_path)
-        if db_path.exists():
-            from .storage import status_snapshot
-            status_snapshot(db_path)  # schema recognition without binding/migration
-            connection = sqlite3.connect(db_path.as_uri()+'?mode=rw', uri=True, timeout=1)
-            try:
-                result = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-                if result and result[0]:
-                    raise ValueError('database connections still active; restore refused')
-            finally:
-                connection.close()
-
-
 def require_empty_queue(db):
     if db.execute("SELECT count(*) FROM outbox WHERE status IN ('pending','blocked')").fetchone()[0]:
         raise ValueError('pending or blocked notifications prevent migration')
@@ -153,6 +176,20 @@ def _write_marker(path, value):
     atomic_private_write(path, json.dumps(value, sort_keys=True) + '\n')
 
 
+def _finish_switch(marker, recovery):
+    # Keep the already-fsynced journal inode until the cross-directory rename is
+    # durable. On an fsync failure it can be restored without writing new data.
+    finished = recovery/'finished.json'
+    os.replace(marker, finished)
+    try:
+        fsync_directory(recovery)
+        fsync_directory(marker.parent)
+    except BaseException:
+        os.replace(finished, marker)
+        fsync_directory(marker.parent)
+        raise
+
+
 def apply_switch(config_path, token_path, store, cfg, token, bot_id, *, state_dir,
                  expected_config=None, expected_token=None):
     """Switch using a caller-held lock and already verified new bot/destination.
@@ -162,17 +199,17 @@ def apply_switch(config_path, token_path, store, cfg, token, bot_id, *, state_di
     directory (sensitive old token) but clears the startup-blocking marker.
     """
     config_path, token_path = ensure_plain_path(config_path), ensure_plain_path(token_path)
-    cfg = validate_config(cfg)
+    cfg = validate_config({**cfg, 'notification_bot_id': str(bot_id)})
     validate_telegram_token(token)
     if str(bot_id) != token.split(':', 1)[0]:
         raise ValueError('notification identity mismatch')
     old_cfg = load_config(config_path)
     if cfg['observer_uid'] != old_cfg['observer_uid'] or cfg['targets'] != old_cfg['targets']:
         raise ValueError('notification switch cannot change observer or targets')
-    if any(cfg[k] != old_cfg[k] for k in cfg if k not in ('chat_id', 'thread_id', 'telegram_proxy')):
+    if any(cfg[k] != old_cfg[k] for k in cfg if k not in ('chat_id', 'thread_id', 'telegram_proxy', 'notification_bot_id')):
         raise ValueError('notification switch cannot change monitoring rules')
-    directory = private_directory(state_dir)
-    assert_no_recovery(directory)
+    directory = trusted_recovery_directory(config_path.parent)
+    assert_no_recovery(state_dir, config_path=config_path)
     if expected_config is not None and revision(config_path) != expected_config:
         raise ValueError('concurrent configuration modification')
     if expected_token is not None and revision(token_path) != expected_token:
@@ -193,8 +230,9 @@ def apply_switch(config_path, token_path, store, cfg, token, bot_id, *, state_di
     database_path = str(Path(store.db.execute('PRAGMA database_list').fetchone()[2]).absolute())
     hashes = {name: revision(recovery/name) for name in ('config.json', 'telegram_token', 'monitor.sqlite3')}
     marker = directory/RECOVERY_MARKER
-    _write_marker(marker, {'version': 1, 'recovery_dir': recovery.name, 'hashes': hashes,
-                           'config_path': str(config_path), 'token_path': str(token_path), 'database_path': database_path})
+    journal = {'version': 1, 'recovery_dir': recovery.name, 'hashes': hashes,
+               'config_path': str(config_path), 'token_path': str(token_path), 'database_path': database_path}
+    _write_marker(marker, journal)
     try:
         with store.db:
             store.db.execute('BEGIN IMMEDIATE')
@@ -203,17 +241,12 @@ def apply_switch(config_path, token_path, store, cfg, token, bot_id, *, state_di
             # journal still prevent observation of a half-switch; rollback restores
             # the SQLite snapshot even when that inner transaction committed.
             store.rebind_notifications(cfg, str(bot_id))
-            atomic_private_write(config_path, json.dumps(cfg, ensure_ascii=False, indent=2)+'\n')
+            atomic_write_config(config_path, cfg)
             atomic_private_write(token_path, token+'\n')
-        marker.unlink()
-        fsync_directory(directory)
+        _finish_switch(marker, recovery)
     except BaseException:
-        try:
-            store.db.rollback()
-            recover_switch(config_path, token_path, store.db, state_dir=directory)
-        except BaseException:
-            # Deliberately preserve the durable marker if rollback itself fails.
-            pass
+        store.db.rollback()
+        recover_switch(config_path, token_path, store.db, state_dir=state_dir)
         raise
     return {'switched': True, 'bot_id': str(bot_id), 'recovery_directory': str(recovery)}
 
@@ -224,8 +257,8 @@ def recover_switch(config_path, token_path, connection, *, state_dir):
     Caller holds the same monitor.lock. Never follows paths supplied in a marker
     outside the caller's exact configured destinations and recovery directory.
     """
-    directory = Path(state_dir).absolute()
-    marker = ensure_plain_path(directory/RECOVERY_MARKER)
+    marker = trusted_recovery_file(recovery_marker(config_path, state_dir, RECOVERY_MARKER))
+    directory = marker.parent
     data = json.loads(marker.read_text())
     name = data.get('recovery_dir', '')
     if data.get('version') != 1 or not re.fullmatch(r'notification-recovery-[0-9a-f]{32}', name):
@@ -237,10 +270,9 @@ def recover_switch(config_path, token_path, connection, *, state_dir):
     if data.get('database_path') != database_path:
         raise ValueError('recovery database destination mismatch')
     recovery = directory/name
-    if recovery.is_symlink() or not recovery.is_dir():
-        raise ValueError('invalid recovery directory')
+    trusted_recovery_directory(recovery)
     for member in ('config.json', 'telegram_token', 'monitor.sqlite3'):
-        if revision(recovery/member) != data.get('hashes', {}).get(member):
+        if revision(trusted_recovery_file(recovery/member)) != data.get('hashes', {}).get(member):
             raise ValueError('recovery hash mismatch')
     load_config(recovery/'config.json')
     validate_telegram_token((recovery/'telegram_token').read_text().rstrip('\r\n'))
@@ -252,8 +284,7 @@ def recover_switch(config_path, token_path, connection, *, state_dir):
         source.backup(connection)
     finally:
         source.close()
-    atomic_private_write(config_path, (recovery/'config.json').read_bytes().decode('utf-8'))
+    _atomic_write(config_path, (recovery/'config.json').read_bytes().decode('utf-8'), preserve=True)
     atomic_private_write(token_path, (recovery/'telegram_token').read_bytes().decode('utf-8'))
-    marker.unlink()
-    fsync_directory(directory)
+    _finish_switch(marker, recovery)
     return {'recovered': True, 'credentials_restored': True}

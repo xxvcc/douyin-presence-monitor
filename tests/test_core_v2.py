@@ -88,6 +88,48 @@ class StorageV2(unittest.TestCase):
         db.rebind_notifications({**self.cfg,'chat_id':2},'456')
         self.cfg['chat_id']=2; self.save(db,now=NOW+1)
         self.assertEqual(db.pending(NOW+1)[0]['bot_id'],'456')
+
+    def test_first_collection_queues_for_bot_verified_at_initialization(self):
+        self.cfg['notification_bot_id'] = '123'
+        db = self.open()
+        self.save(db)
+        self.assertEqual(db.pending(NOW)[0]['bot_id'], '123')
+        with self.assertRaises(ValueError):
+            db.bind_notification_bot('456')
+        with self.assertRaises(ValueError):
+            db.bind({**self.cfg, 'notification_bot_id': '456'})
+        db.bind_notification_bot('123')
+        self.assertEqual(db.pending(NOW)[0]['bot_id'], '123')
+
+    def test_interrupted_first_creation_is_retryable(self):
+        from douyin_monitor import storage
+        with patch.object(storage, '_SCHEMA', (*storage._SCHEMA, 'invalid SQL')), \
+                self.assertRaises(sqlite3.OperationalError):
+            Store(self.path)
+        self.assertFalse(self.path.exists())
+        db = self.open()
+        self.assertEqual(db.version, 2)
+
+    def test_first_creation_preserves_orphaned_database_files(self):
+        wal = self.path.with_name(self.path.name + '-wal')
+        wal.write_bytes(b'saved sidecar')
+        with self.assertRaises(ValueError):
+            Store(self.path)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(wal.read_bytes(), b'saved sidecar')
+
+    def test_database_publication_interruption_reclaims_only_its_staging_link(self):
+        db = self.open()
+        db.close()
+        stage = self.path.parent / ('.' + self.path.name + '.creating-before-crash')
+        os.link(self.path, stage)
+        other = stage.with_name('.other-file')
+        other.write_text('keep')
+        db = self.open()
+        self.assertEqual(db.version, 2)
+        self.assertFalse(stage.exists())
+        self.assertEqual(self.path.stat().st_nlink, 1)
+        self.assertEqual(other.read_text(), 'keep')
     def test_save_cannot_bypass_immutable_route(self):
         db=self.open()
         with self.assertRaises(ValueError):

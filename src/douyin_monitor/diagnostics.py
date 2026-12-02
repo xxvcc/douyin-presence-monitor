@@ -12,6 +12,7 @@ import math
 import time
 
 from .domain import REASONS
+from .config import sampling_gap_limit
 
 
 _NOTES = ('只读历史诊断：不联网、不读取凭据、不改变通知。',
@@ -53,12 +54,13 @@ def _sample_problem(row, now, budget):
     return ''
 
 
-def analyze_observations(samples, *, now, poll_seconds, history_truncated=False):
+def analyze_observations(samples, *, now, poll_seconds, history_truncated=False, enabled_count=1):
     """Consume samples in INSERTION order, preserving clock rollback evidence."""
     if not _number(now) or now < 946684800 or not _number(poll_seconds) or poll_seconds <= 0:
         raise ValueError('invalid diagnostics clock or polling interval')
     # Same gap budget as runtime confidence, not a platform heartbeat constant.
     budget = max(90, poll_seconds * 3)
+    gap_limit = sampling_gap_limit(poll_seconds, enabled_count)
     out = {
         'samples_examined': 0, 'history_truncated': bool(history_truncated),
         'history_start_at': None, 'latest_sample_at': None, 'latest_sample_age_seconds': None,
@@ -69,7 +71,7 @@ def analyze_observations(samples, *, now, poll_seconds, history_truncated=False)
         'response_freshness': 'unavailable', 'response_age_seconds': None,
         'last_valid_response_at': None, 'last_valid_response_age_seconds': None,
         'server_clock_offset_seconds': None, 'freshness_limit_seconds': budget,
-        'comparison_gap_limit_seconds': budget,
+        'comparison_gap_limit_seconds': gap_limit,
     }
     previous = last_valid = None
     for index, raw in enumerate(samples):
@@ -84,13 +86,14 @@ def analyze_observations(samples, *, now, poll_seconds, history_truncated=False)
                    response_freshness='unavailable', response_age_seconds=None,
                    server_clock_offset_seconds=None)
         problem = _sample_problem(row, now, budget)
-        progress = 'unavailable'
         if not problem and previous is not None:
             if observed <= previous['observed_at'] or row['server_at'] < previous['server_at']:
-                problem, progress = 'response_out_of_order', 'out_of_order'
+                problem = 'response_out_of_order'
             elif row['returned_active_at'] < previous['returned_active_at']:
-                problem, progress = 'timestamp_regression', 'regressed'
+                problem = 'timestamp_regression'
         if problem:
+            progress = {'response_out_of_order': 'out_of_order',
+                        'timestamp_regression': 'regressed'}.get(problem, 'unavailable')
             out.update(progress=progress, latest_reason=problem, unchanged_comparisons=0)
             if problem == 'clock_anomaly':
                 out['response_freshness'] = 'clock_anomaly'
@@ -102,7 +105,7 @@ def analyze_observations(samples, *, now, poll_seconds, history_truncated=False)
             previous = None
             continue
         out['latest_reason'] = ''
-        if previous is None or observed - previous['observed_at'] > budget:
+        if previous is None or observed - previous['observed_at'] > gap_limit:
             out.update(progress='baseline' if index == 0 else 'gap', unchanged_comparisons=0)
             if out['last_advance_observed_at'] is not None:
                 out['continuous_since_last_advance'] = False
@@ -137,6 +140,7 @@ def diagnostic_snapshot(path, cfg, *, target=None, limit=10000, now=None):
     if type(limit) is not int or not 1 <= limit <= 10000:
         raise ValueError('invalid history limit')
     targets = [t for t in cfg['targets'] if target is None or t['target'] == target]
+    enabled_count = sum(t['enabled'] for t in cfg['targets'])
     if target is not None and not targets:
         raise ValueError('target not configured')
     db = _readonly(path)
@@ -166,7 +170,7 @@ def diagnostic_snapshot(path, cfg, *, target=None, limit=10000, now=None):
             result['targets'].append({
                 'target': configured['target'], 'label': configured['label'], 'enabled': configured['enabled'],
                 **analyze_observations(samples, now=now, poll_seconds=cfg['poll_seconds'],
-                                       history_truncated=truncated),
+                                       history_truncated=truncated, enabled_count=enabled_count),
             })
         return result
     finally:

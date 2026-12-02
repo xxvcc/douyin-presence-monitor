@@ -10,14 +10,17 @@ import signal
 import threading
 import time
 
-from .domain import Problem, Observation, State, advance, retry_delay
+from .config import REQUEST_SPACING, sampling_gap_limit
+from .domain import Observation, Problem, State, advance, retry_delay
 from .locking import InstanceLock
+from .menu_settings import effective_settings
 from .storage import Store
 from .transport import DouyinClient, TelegramClient
 
 ACCOUNT_REASONS = {'login_expired', 'account_mismatch', 'identity_unverified'}
 HEARTBEAT_SECONDS = 15
-REQUEST_SPACING = 1.0
+WORKER_RETRY_SECONDS = 15
+PRUNE_INTERVAL = 3600
 logger = logging.getLogger('douyin_monitor')
 
 
@@ -48,6 +51,7 @@ def _bot_token(credentials_dir):
 def _heartbeat(path, stop):
     db = Store(path)
     try:
+        db.runtime_metadata(heartbeat_worker='running')
         while not stop.wait(HEARTBEAT_SECONDS):
             try:
                 db.runtime_metadata(heartbeat_at=time.time())
@@ -55,6 +59,45 @@ def _heartbeat(path, stop):
                 logger.warning('heartbeat_write_failed', extra={'fields': {'reason': 'storage_error'}})
     finally:
         db.close()
+
+
+class Worker:
+    """The collector restarts an unavailable worker; each thread owns its DB connection."""
+    def __init__(self, name, status_key, target, args):
+        self.name = name
+        self.status_key = status_key
+        self.target = target
+        self.args = args
+        self.thread = None
+        self.retry_at = 0
+
+    def _run(self):
+        try:
+            self.target(*self.args)
+        except Exception:
+            _log('worker_failed', level=logging.ERROR, worker=self.name)
+
+    def maintain(self, db):
+        now = time.monotonic()
+        if self.thread is not None:
+            if self.thread.is_alive():
+                return
+            self.thread.join()
+            self.thread = None
+            self.retry_at = now + WORKER_RETRY_SECONDS
+            db.runtime_metadata(**{self.status_key: 'retrying'})
+        if now < self.retry_at:
+            return
+        thread = threading.Thread(target=self._run, name=self.name)
+        db.runtime_metadata(**{self.status_key: 'starting'})
+        try:
+            thread.start()
+        except RuntimeError:
+            self.retry_at = now + WORKER_RETRY_SECONDS
+            db.runtime_metadata(**{self.status_key: 'retrying'})
+            _log('worker_start_failed', level=logging.ERROR, worker=self.name)
+        else:
+            self.thread = thread
 
 
 class CollectorProgress:
@@ -92,6 +135,7 @@ def sender_loop(path, cfg, credentials_dir, stop, fatal):
     client = None
     bot_id = None
     try:
+        db.runtime_metadata(notification_worker='running')
         while not stop.is_set():
             try:
                 if client is None:
@@ -111,7 +155,10 @@ def sender_loop(path, cfg, credentials_dir, stop, fatal):
                         identity = candidate.get_me()
                     except Problem as error:
                         if not error.permanent:
-                            raise
+                            delay = max(30, error.retry_after)
+                            _log('notification_identity_retry', level=logging.WARNING, reason=error.code, delay=delay)
+                            stop.wait(min(delay, threading.TIMEOUT_MAX))
+                            continue
                         db.block_notification_sender(credential_bot, error, time.time())
                         _log('notification_sender_blocked', level=logging.ERROR,
                              reason='sender_auth_permanent', error=error.code, detail=error.detail)
@@ -143,7 +190,7 @@ def sender_loop(path, cfg, credentials_dir, stop, fatal):
                     db.mark_sent(row['id'], message_id, time.time())
                     _log('telegram_accepted', outbox_id=row['id'], message_id=message_id)
                 except Problem as error:
-                    delay = min(3600, max(error.retry_after, 30 * 2 ** min(row['attempts'], 7)))
+                    delay = max(error.retry_after, min(3600, 30 * 2 ** min(row['attempts'], 7)))
                     db.mark_failed(row['id'], error.code, time.time(), delay, permanent=error.permanent)
                     _log('notification_blocked' if error.permanent else 'notification_retry', level=logging.ERROR if error.permanent else logging.WARNING, outbox_id=row['id'], reason=error.code, delay=delay)
             except Exception:
@@ -165,18 +212,27 @@ def _delay(state, cfg, problem):
                                        timeout_alert_after=cfg['timeout_alert_after'])
 
 
-def _advance(state, observation, problem, now, cfg, *, notify_allowed=True):
+def _advance(state, observation: Observation | None, problem, now, cfg, *, notify_allowed=True):
     if observation is not None and problem is None:
         from .health import observation_issue
         issue = observation_issue(observation.active_at, observation.server_at, now,
                                   now=now, poll_seconds=cfg['poll_seconds'])
         if issue:
             problem = Problem('future_active_time' if issue == 'future_active_time' else 'server_clock_invalid')
+    enabled_count = sum(t['enabled'] for t in cfg.get('targets', ()))
     events = advance(state, observation, problem, now, cfg['offline_after_seconds'],
-                     cfg['unknown_reason_cooldown'], max_gap=max(90, cfg['poll_seconds'] * 3),
+                     cfg['unknown_reason_cooldown'], max_gap=sampling_gap_limit(cfg['poll_seconds'], enabled_count),
                      timeout_alert_after=cfg['timeout_alert_after'], notify_allowed=notify_allowed)
     _delay(state, cfg, problem)
     return events
+
+
+def _recover_account(db, previous, cfg, now):
+    # Account checks have no activity timestamps or presence classification.
+    state = State(last_success_at=now, last_attempt_at=now, next_delay=cfg['poll_seconds'])
+    event = {'kind': 'recovered', 'at': now, 'reason': previous.reason, 'notify': previous.unknown_alerted}
+    db.save_account(state, [event], cfg, now)
+    return state
 
 
 def _sample_record(state, observation, now):
@@ -187,8 +243,34 @@ def _sample_record(state, observation, now):
             'unknown_alerted': state.unknown_alerted}
 
 
-def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False, config_path=None):
-    from .observability import setup_logging
+def _target_schedule(db, cfg, previous_states, now, *, reset=False, once=False):
+    targets = [t for t in cfg['targets'] if t['enabled']]
+    states, due = {}, {}
+    for target in targets:
+        key = target['target']
+        state = previous_states.get(key) if previous_states is not None else None
+        if state is None:
+            state = db.load(key)
+            state.reset_confidence(rebaseline=previous_states is not None)
+            if state.reason in ACCOUNT_REASONS:
+                # Older stores copied the shared account episode into target state.
+                state.unknown_alerted = False
+                state.notified_reason = ''
+                state.notified_at = 0
+        elif reset:
+            # A new classification threshold takes a baseline on the next sample.
+            state.reset_confidence(rebaseline=True)
+        states[key] = state
+        interval = cfg['poll_seconds']
+        if state.mode == 'unknown':
+            interval = max(interval, state.next_delay)  # preserve upstream backoff
+        due[key] = now if once else max(now, state.last_attempt_at + interval)
+    return targets, states, due
+
+
+def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False, config_path=None,
+        telegram_menu=False):
+    from .observability import prune_logs, setup_logging
     from .paths import managed_path
     from .management import assert_no_recovery
     from . import __version__
@@ -197,7 +279,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = state_dir / 'monitor.sqlite3'
     with InstanceLock(state_dir / 'monitor.lock'):
-        assert_no_recovery(state_dir)
+        assert_no_recovery(state_dir, config_path=config_path)
         if config_path is not None:
             from .config import load_config
             cfg = load_config(config_path)
@@ -212,7 +294,7 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                       total_bytes=cfg.get('log_total_bytes', 104857600))
         db = Store(path)
         stop, fatal = threading.Event(), threading.Event()
-        threads, previous_handlers = [], {}
+        workers, previous_handlers = [], {}
         started = False
         progress = None
         try:
@@ -221,18 +303,10 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
             if not no_notify and token:
                 db.check_notification_bot(token.split(':', 1)[0])
             client = DouyinClient(session, timeout=cfg.get('request_timeout', 12))
-            targets = [t for t in cfg['targets'] if t['enabled']]
-            states = {t['target']: db.load(t['target']) for t in targets}
-            for state in states.values():
-                state.reset_confidence()
-                if state.reason in ACCOUNT_REASONS:
-                    # Legacy migration copied the shared login episode into target
-                    # state; it never represented a separate target notification.
-                    state.unknown_alerted = False
-                    state.notified_reason = ''
-                    state.notified_at = 0
+            base_cfg = cfg
+            cfg, settings_revision = effective_settings(db.db, base_cfg)
             now = time.time()
-            due = {target: now if once else max(now, s.last_attempt_at + s.next_delay) for target, s in states.items()}
+            targets, states, due = _target_schedule(db, cfg, None, now, once=once)
             account = db.load_account()
             account.reset_confidence()
             identity_until = 0
@@ -242,24 +316,50 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     previous_handlers[sig] = signal.getsignal(sig)
                     signal.signal(sig, lambda *_: stop.set())
-            db.runtime_metadata(heartbeat_at=now, started_at=now, stopped_at=None, pid=os.getpid(), status='running')
+            db.runtime_metadata(heartbeat_at=now, started_at=now, stopped_at=None, pid=os.getpid(),
+                                status='running', menu_worker='disabled', settings_revision=settings_revision,
+                                baseline_after={})
             started = True
             progress = CollectorProgress(db, cfg, targets)
             progress.mark('starting' if targets else 'idle')
             _log('service_started', version=__version__, pid=os.getpid(), targets=len(targets))
-            heartbeat = threading.Thread(target=_heartbeat, args=(path, stop), name='monitor-heartbeat')
-            heartbeat.start(); threads.append(heartbeat)
+            workers.append(Worker('monitor-heartbeat', 'heartbeat_worker', _heartbeat, (path, stop)))
             if not no_notify:
-                sender = threading.Thread(target=sender_loop, args=(path, cfg, credentials_dir, stop, fatal), name='telegram-outbox')
-                try:
-                    sender.start()
-                except RuntimeError:
-                    logger.warning('notification_worker_start_failed', extra={'fields': {'reason': 'internal_error'}})
-                else:
-                    threads.append(sender)
+                workers.append(Worker('telegram-outbox', 'notification_worker', sender_loop,
+                                      (path, cfg, credentials_dir, stop, fatal)))
+            else:
+                db.runtime_metadata(notification_worker='disabled')
+            menu_active = telegram_menu and not no_notify and not once and cfg['chat_id'] > 0 and cfg.get('thread_id') is None
+            if menu_active:
+                from .menu_worker import run_menu
+                workers.append(Worker('telegram-menu', 'menu_worker', run_menu, (path, base_cfg, credentials_dir, stop)))
+            elif telegram_menu and not (no_notify or once):
+                db.runtime_metadata(menu_worker='private_chat_required')
+            baseline_after = {}
+            next_prune = 0.0
             while not stop.is_set():
+                for worker in workers:
+                    worker.maintain(db)
                 now = time.time()
+                if menu_active:
+                    updated, revision = effective_settings(db.db, base_cfg)
+                    if settings_revision != revision:
+                        reset = cfg['offline_after_seconds'] != updated['offline_after_seconds']
+                        old_keys = set(states)
+                        targets, states, due = _target_schedule(db, updated, states, now, reset=reset)
+                        for key in states:
+                            if reset or key not in old_keys:
+                                baseline_after[key] = now
+                        cfg, settings_revision = updated, revision
+                        progress.poll_seconds = cfg['poll_seconds']
+                        progress.targets = [t['target'] for t in targets]
+                        db.runtime_metadata(settings_revision=revision, baseline_after=baseline_after)
+                        progress.mark('starting' if targets else 'idle')
                 ready = [t for t in targets if once or due[t['target']] <= now]
+                if (not ready or account_due > now) and now >= next_prune:
+                    db.prune_history(now, cfg['retention_days'])
+                    prune_logs(now)
+                    next_prune = now + PRUNE_INTERVAL
                 if ready and (once or account_due <= now):
                     shared_problem = None
                     try:
@@ -271,18 +371,13 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                         shared_problem = error
                     except Exception:
                         shared_problem = Problem('internal_error')
-                    if shared_problem is None and account.mode == 'unknown' and account.reason in ACCOUNT_REASONS:
-                        # Login health is proven by identity, not target visibility.
-                        # Network-timeout episodes instead retain their counters until
-                        # collection resolves the timeout or ownership transfers below.
-                        recovered_at = time.time()
-                        progress.mark('commit')
-                        events = _advance(account, Observation(recovered_at, recovered_at), None, recovered_at, cfg)
-                        db.save_account(account, events, cfg, recovered_at)
-                        account_due = recovered_at
                     account_recorded = False
+                    settings_changed = False
                     for target in ready:
                         if stop.is_set():
+                            break
+                        if menu_active and effective_settings(db.db, base_cfg)[1] != settings_revision:
+                            settings_changed = True
                             break
                         key = target['target']
                         state = states[key]
@@ -324,14 +419,13 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                             db.save_account(account, events, cfg, now)
                             account_due = now + account.next_delay
                             account_recorded = True
-                        elif account.mode == 'unknown' and not shared_problem and (
+                        elif account.mode == 'unknown' and account.reason not in ACCOUNT_REASONS and not shared_problem and (
                                 observation is not None or (account.reason == 'network_timeout'
                                                             and problem and problem.code != 'network_timeout')):
                             # Identity succeeded and collection did not continue the
                             # timeout. Account health can recover despite an unrelated
                             # target error, without consuming that target's own episode.
-                            events = _advance(account, Observation(now, now), None, now, cfg)
-                            db.save_account(account, events, cfg, now)
+                            account = _recover_account(db, account, cfg, now)
                             account_due = now
                         covered = bool(shared_problem and account.unknown_alerted
                                        and account.notified_reason == shared_problem.code)
@@ -347,11 +441,20 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
                         record = _sample_record(state, observation, now)
                         db.save(state, record, events, {**cfg, **target}, cfg['retention_days'],
                                 announce=state.mode != 'unknown' and not no_notify)
+                        next_prune = now + PRUNE_INTERVAL
                         progress.mark('commit', target=key, completed_at=time.time())
                         due[key] = now + state.next_delay
                         _log('sample', level=logging.WARNING if state.mode == 'unknown' else logging.INFO, target=key, **record)
                         if once:
                             print(json.dumps({**record, 'target': key, 'events': [e['kind'] for e in events]}, ensure_ascii=False), flush=True)
+                    # A successful profile lookup may be followed by a login error
+                    # from any target. Decide login recovery after the whole pass.
+                    if settings_changed:
+                        continue
+                    if (not stop.is_set() and shared_problem is None and account.mode == 'unknown'
+                            and account.reason in ACCOUNT_REASONS):
+                        account_due = time.time()
+                        account = _recover_account(db, account, cfg, account_due)
                 if once:
                     break
                 next_due = min(due.values(), default=time.time() + HEARTBEAT_SECONDS)
@@ -364,13 +467,15 @@ def run(cfg, credentials_dir, state_dir, log_dir, *, once=False, no_notify=False
             stop.set()
             # Never release the instance lock while any network/storage worker can
             # still mutate this database. Configured socket timeout bounds normal joins.
-            for thread in threads:
-                thread.join()
+            for worker in workers:
+                if worker.thread is not None:
+                    worker.thread.join()
             try:
                 if started:
                     if progress is not None:
                         progress.mark('stopped')
-                    db.runtime_metadata(heartbeat_at=time.time(), stopped_at=time.time(), status='stopped')
+                    db.runtime_metadata(heartbeat_at=time.time(), stopped_at=time.time(), status='stopped',
+                                        **{worker.status_key: 'stopped' for worker in workers})
                     _log('service_stopped', pid=os.getpid(), fatal=fatal.is_set())
             finally:
                 db.close()
@@ -390,8 +495,12 @@ def probe(cfg, credentials_dir):
             continue
         try:
             observation = client.presence(target['target'])
+            state = State()
+            _advance(state, observation, None, time.time(), cfg)
+            if state.mode == 'unknown':
+                raise Problem(state.reason)
             result['targets'][target['target']] = {**dataclasses.asdict(observation),
-                'mode': 'recent' if observation.server_at - observation.active_at <= cfg['offline_after_seconds'] else 'inactive'}
+                                                  'mode': state.mode}
         except Problem as error:
             result['targets'][target['target']] = {'mode': 'unknown', 'reason': error.code}
             if error.code in ACCOUNT_REASONS:

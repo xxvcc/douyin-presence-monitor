@@ -6,7 +6,6 @@ lazy: --help and configuration inspection never initialize services or storage.
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import datetime as dt
 import json
 import logging
@@ -14,12 +13,11 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-import time
 
-from .config import SAFE_RULES, atomic_write_config, load_config, parse_target, validate_config
+from .config import SAFE_RULES, atomic_write_config, load_config, load_config_revision, parse_target, validate_config
 from .credentials import (atomic_private_write, prompt_secret, read_secret,
                           require_tty, fsync_directory, ensure_plain_path)
-from .management import (RECOVERY_MARKER, RESTORE_MARKER, apply_switch, assert_no_recovery, change_outbox,
+from .management import (apply_switch, assert_no_recovery, change_outbox,
                          mutate_config, mutation_lock, private_directory, recover_switch,
                          require_empty_queue, revision)
 
@@ -71,7 +69,10 @@ def build_parser():
     commands.add_parser('init', help='TTY first-run wizard; never overwrite an existing setup')
     run = commands.add_parser('run', help='run collector and durable sender')
     run.add_argument('--once', action='store_true')
-    run.add_argument('--no-notify', action='store_true')
+    run.add_argument('--telegram-menu', action='store_true', default=os.environ.get('DPM_TELEGRAM_MENU') == '1',
+                     help='serve the private Telegram conversation menu using outbound long polling')
+    run.add_argument('--no-notify', action='store_true',
+                     help='pause delivery and skip startup notices; other events remain queued for a later run')
     commands.add_parser('probe', help='explicit network identity and target probe; no persistence')
     commands.add_parser('status', help='offline read-only status; never creates or migrates SQLite')
     commands.add_parser('health', help='read-only process/collector health; exit 1 if not healthy')
@@ -121,6 +122,10 @@ def build_parser():
     export.add_argument('--target')
     export.add_argument('--since')
     outbox = commands.add_parser('outbox').add_subparsers(dest='action', required=True)
+    queue = outbox.add_parser('list', help='show notification IDs and errors; defaults to unresolved rows')
+    queue.add_argument('--status', choices=('pending', 'blocked', 'sent', 'discarded'))
+    queue.add_argument('--limit', type=positive_int, default=100)
+    queue.add_argument('--after-id', type=int, default=0, help='continue after the last displayed outbox ID')
     retry = outbox.add_parser('retry', help='requeue an explicit BLOCKED notification on its original route')
     retry.add_argument('id', type=int)
     discard = outbox.add_parser('discard', help='explicitly terminate a BLOCKED notification; history retained')
@@ -181,6 +186,8 @@ def _verified_bot(token, cfg):
     identity = bot.get_me()
     if identity.get('is_bot') is not True or str(identity.get('id')) != token.split(':', 1)[0]:
         raise ValueError('notification identity mismatch')
+    if cfg.get('notification_bot_id', str(identity['id'])) != str(identity['id']):
+        raise ValueError('notification bot changed; explicit switch required')
     chat = bot.get_chat(cfg['chat_id'])
     if str(chat.get('id')) != str(cfg['chat_id']):
         raise ValueError('notification destination mismatch')
@@ -215,12 +222,12 @@ def init_setup(args):
     route = _route_inputs(None)
     cfg = validate_config({'observer_uid': str(observer), 'target': target, 'label': label, **route})
     bot, bot_id = _verified_bot(token, cfg)
+    cfg['notification_bot_id'] = bot_id
     _consent()
-    message_id = _send_test(bot, cfg)
     private_directory(config_path.parent)
     private_directory(credential_dir)
     with mutation_lock(args.state_dir):
-        assert_no_recovery(args.state_dir)
+        assert_no_recovery(args.state_dir, config_path=config_path)
         if any(p.exists() or p.is_symlink() for p in (config_path, session_path, token_path, Path(args.state_dir)/'monitor.sqlite3')):
             raise ValueError('concurrent setup creation')
         marker = Path(args.state_dir)/'init-recovery.json'
@@ -228,6 +235,7 @@ def init_setup(args):
                                                 'instruction': 'remove only partial setup files after review; rerun init'})+'\n')
         created = []
         try:
+            message_id = _send_test(bot, cfg)
             for path, value in ((session_path, session+'\n'), (token_path, token+'\n')):
                 created.append(path)  # also clean up a replace whose directory fsync failed
                 atomic_private_write(path, value)
@@ -239,23 +247,23 @@ def init_setup(args):
             for path in reversed(created):
                 path.unlink(missing_ok=True)
                 fsync_directory(path.parent)
-            marker.unlink()
+            marker.unlink(missing_ok=True)
             fsync_directory(marker.parent)
             raise
     audit(args, 'init', bot_id=bot_id, target=target)
     return {'initialized': True, 'message_id': message_id, 'observer_uid': cfg['observer_uid']}
 
 
-def notify_setup(args, cfg, db_path):
+def notify_setup(args, db_path):
     require_tty()
-    config_revision = revision(args.config)
+    cfg, config_revision = load_config_revision(args.config)
     token_path = Path(args.credentials)/'telegram_token'
     token_revision = revision(token_path)
     token = prompt_secret('telegram_token')
-    updated = validate_config({**cfg, **_route_inputs(cfg)})
+    updated = validate_config({**cfg, **_route_inputs(cfg), 'notification_bot_id': token.split(':', 1)[0]})
     # Do not touch DB, test-send, or backup if a running collector owns the lock.
     with mutation_lock(args.state_dir):
-        assert_no_recovery(args.state_dir)
+        assert_no_recovery(args.state_dir, config_path=args.config)
         if revision(args.config) != config_revision or revision(token_path) != token_revision:
             raise ValueError('concurrent configuration modification')
         if not db_path.is_file():
@@ -265,11 +273,15 @@ def notify_setup(args, cfg, db_path):
         store = Store(db_path)
         try:
             require_empty_queue(store.db)
-            store.bind(cfg)
-            store.bind_notification_bot(read_secret(token_path).split(':', 1)[0])
+            store.check_binding(cfg)
+            old_bot_id = read_secret(token_path).split(':', 1)[0]
+            store.check_notification_bot(old_bot_id)
+            if cfg.get('notification_bot_id', old_bot_id) != old_bot_id:
+                raise ValueError('existing notification identity mismatch')
             bot, bot_id = _verified_bot(token, updated)
             _consent()
             message_id = _send_test(bot, updated)
+            store.bind(cfg)
             backup = create_backup(args.config, db_path, Path(args.state_dir).parent/'backups')
             result = apply_switch(args.config, token_path, store, updated, token, bot_id,
                                   state_dir=args.state_dir, expected_config=config_revision,
@@ -280,16 +292,16 @@ def notify_setup(args, cfg, db_path):
     return {**result, 'backup': str(backup), 'message_id': message_id}
 
 
-def update_credentials(args, cfg):
+def update_credentials(args):
     require_tty()
-    expected_config = revision(args.config)
+    cfg, expected_config = load_config_revision(args.config)
     path = Path(args.credentials)/'douyin_session'
     expected_secret = revision(path)
     session = prompt_secret('douyin_session')
     from .transport import DouyinClient
     DouyinClient(session, timeout=cfg['request_timeout']).verify_identity(cfg['observer_uid'])
     with mutation_lock(args.state_dir):
-        assert_no_recovery(args.state_dir)
+        assert_no_recovery(args.state_dir, config_path=args.config)
         if revision(args.config) != expected_config or revision(path) != expected_secret:
             raise ValueError('concurrent configuration modification')
         atomic_private_write(path, session+'\n')
@@ -315,22 +327,14 @@ def _target_change(args, cfg):
 
 
 def _logs(args):
-    from .observability import read_logs
-    target = parse_target(args.target) if args.target else None
-    since = parse_since(args.since)
-    seen = deque(maxlen=10000)
-    while True:
-        rows = read_logs(args.log_dir, stream=args.stream, level=args.level.upper() if args.level else None,
-                         target=target, since=since, limit=args.limit)
-        if not args.follow:
-            return rows
-        previous = set(seen)
-        for row in rows:
-            key = json.dumps(row, sort_keys=True, ensure_ascii=False)
-            if key not in previous:
-                emit(row, args)
-                seen.append(key)
-        time.sleep(1)
+    from .observability import follow_logs, read_logs
+    options = {'stream': args.stream, 'level': args.level, 'limit': args.limit,
+               'target': parse_target(args.target) if args.target else None,
+               'since': parse_since(args.since)}
+    if not args.follow:
+        return read_logs(args.log_dir, **options)
+    for row in follow_logs(args.log_dir, **options):
+        emit(row, args)
 
 
 def guard_export_destination(args):
@@ -367,17 +371,20 @@ def dispatch(args):
         from .storage import list_events
         return list_events(db_path, target=parse_target(args.target) if args.target else None,
                            since=parse_since(args.since), limit=args.limit)
+    if command == 'outbox' and args.action == 'list':
+        from .storage import list_outbox
+        return list_outbox(db_path, status=args.status, limit=args.limit, after_id=args.after_id)
+    if command == 'credentials':
+        return update_credentials(args)
+    if command == 'notify' and args.action == 'setup':
+        return notify_setup(args, db_path)
     if command == 'export':
         from .maintenance import export_data
         guard_export_destination(args)
         return export_data(db_path, args.output, format=args.format,
                            target=parse_target(args.target) if args.target else None, since=parse_since(args.since))
     if command == 'restore':
-        from .maintenance import restore_backup, verify_backup
-        from .management import prepare_restore
-        assert_no_recovery(args.state_dir, allow_restore=True)
-        verify_backup(args.backup_dir)
-        prepare_restore(config_path, db_path, args.state_dir)
+        from .maintenance import restore_backup
         result = restore_backup(args.backup_dir, config_path, db_path, Path(args.state_dir)/'monitor.lock')
         audit(args, 'restore', backup=str(args.backup_dir))
         return {'result': result, 'credentials_must_match_restored_binding': True}
@@ -392,6 +399,10 @@ def dispatch(args):
         audit(args, 'notify_recover')
         return result
     cfg = load_config(config_path)
+    if (command in ('status', 'health', 'diagnostics', 'doctor', 'probe')
+            or (command, getattr(args, 'action', None)) in (('config', 'show'), ('targets', 'list'))):
+        from .menu_settings import read_effective_settings
+        cfg = read_effective_settings(db_path, cfg)
     if command == 'diagnostics':
         from .diagnostics import diagnostic_snapshot
         return diagnostic_snapshot(db_path, cfg, target=parse_target(args.target) if args.target else None,
@@ -400,11 +411,12 @@ def dispatch(args):
         return snapshot(db_path, cfg)
     if command == 'health':
         from .health import health_report
-        from .storage import status_snapshot
-        return health_report(status_snapshot(db_path, cfg), cfg)
+        from .storage import health_snapshot
+        return health_report(health_snapshot(db_path, include_targets=True), cfg)
     if command == 'doctor':
+        from .management import recovery_pending
         result = {'config_valid': True, 'network_checked': False, 'database': snapshot(db_path, cfg),
-                  'recovery_pending': any((Path(args.state_dir)/name).exists() for name in (RECOVERY_MARKER, RESTORE_MARKER, 'init-recovery.json', 'restore-recovery.json'))}
+                  'recovery_pending': recovery_pending(args.state_dir, config_path=args.config)}
         if args.network:
             from .transport import DouyinClient
             DouyinClient(read_secret(Path(args.credentials)/'douyin_session'), timeout=cfg['request_timeout']).verify_identity(cfg['observer_uid'])
@@ -412,10 +424,10 @@ def dispatch(args):
             result.update(network_checked=True, observer_verified=True, bot_id=bot_id)
         return result
     if command == 'run':
-        assert_no_recovery(args.state_dir)
+        assert_no_recovery(args.state_dir, config_path=args.config)
         from .runtime import run
         return run(cfg, args.credentials, args.state_dir, args.log_dir, once=args.once,
-                   no_notify=args.no_notify, config_path=args.config)
+                   no_notify=args.no_notify, config_path=args.config, telegram_menu=args.telegram_menu)
     if command == 'probe':
         from .runtime import probe
         return probe(cfg, args.credentials)
@@ -435,12 +447,8 @@ def dispatch(args):
         result = mutate_config(config_path, args.state_dir, lambda c: _target_change(args, c), revision(config_path))
         audit(args, 'target_'+args.action, target=parse_target(args.target))
         return {'targets': result['targets'], 'history_retained': True}
-    if command == 'credentials':
-        return update_credentials(args, cfg)
     if command == 'notify':
-        if args.action == 'setup':
-            return notify_setup(args, cfg, db_path)
-        assert_no_recovery(args.state_dir)
+        assert_no_recovery(args.state_dir, config_path=args.config)
         bot, bot_id = _verified_bot(read_secret(Path(args.credentials)/'telegram_token'), cfg)
         message_id = _send_test(bot, cfg)
         audit(args, 'notify_test', bot_id=bot_id, message_id=message_id)
@@ -452,7 +460,7 @@ def dispatch(args):
         return {'backup': str(result), 'includes_credentials': False}
     if command == 'outbox':
         with mutation_lock(args.state_dir):
-            assert_no_recovery(args.state_dir)
+            assert_no_recovery(args.state_dir, config_path=args.config)
             from .storage import status_snapshot
             status_snapshot(db_path, cfg)  # reject unrelated/newer schemas before any write
             db = sqlite3.connect(ensure_plain_path(db_path).as_uri()+'?mode=rw', uri=True)

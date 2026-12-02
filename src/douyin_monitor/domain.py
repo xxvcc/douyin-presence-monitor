@@ -41,9 +41,9 @@ class Problem(Exception):
         self.detail = detail if isinstance(detail, str) and re.fullmatch(safe_detail, detail) else ''
         try:
             retry = float(retry_after or 0)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             retry = 0
-        self.retry_after = max(0, min(retry, 3600)) if math.isfinite(retry) else 0
+        self.retry_after = max(0, retry) if math.isfinite(retry) else 0
         self.permanent = bool(permanent)
         super().__init__(self.code)
 
@@ -74,10 +74,13 @@ class State:
         # meta so older schema-2 executables can still read State unchanged.
         self._comparison_allowed = True
 
-    def reset_confidence(self):
+    def reset_confidence(self, *, rebaseline=False):
         # Unknown already carries no presence confidence. Preserve its alert/counter
         # across restarts so short process restarts cannot suppress or duplicate it.
-        if self.mode=='unknown': return
+        if self.mode=='unknown':
+            if rebaseline:
+                self._comparison_allowed = False
+            return
         self._comparison_allowed = False
         self.mode = 'initial'
         self.reason = ''
@@ -182,11 +185,11 @@ def advance(s, observation, problem, now, threshold=600, unknown_cooldown=300, m
     return []
 
 def retry_delay(code, failures, normal=30, retry_after=0, timeout_alert_after=3):
-    if code in ('login_expired','account_mismatch','identity_unverified'): return max(600,retry_after)
+    if code in ('login_expired','account_mismatch','identity_unverified'): return max(600,normal,retry_after)
     if code=='network_timeout':
-        if failures<timeout_alert_after: return min(3600,max(normal,retry_after))
+        if failures<timeout_alert_after: return max(normal,retry_after)
         exponent=failures-timeout_alert_after+1
     else: exponent=failures-1
     base=min(300,normal*2**min(max(0,exponent),8))
     if code=='rate_limited': base=max(120,base)
-    return min(3600,max(base,retry_after))
+    return max(normal,base,retry_after)

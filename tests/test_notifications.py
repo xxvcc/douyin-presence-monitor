@@ -111,7 +111,7 @@ class NotificationTransactionTests(unittest.TestCase):
         pid = os.fork()
         if pid == 0:
             self.store.db = sqlite3.connect(self.root/'monitor.sqlite3')
-            real_write = sw.atomic_private_write
+            real_write = sw.atomic_write_config
             rebind = self.store.rebind_notifications
             def commit_rebind(cfg, bot_id):
                 rebind(cfg, bot_id)
@@ -121,7 +121,7 @@ class NotificationTransactionTests(unittest.TestCase):
                 real_write(path, value)
                 if Path(path) == self.config:
                     os._exit(73)  # no finally/except/rollback handlers run
-            sw.atomic_private_write = crash_after_config
+            sw.atomic_write_config = crash_after_config
             try: self.switch()
             except BaseException: os._exit(74)
             os._exit(75)

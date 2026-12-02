@@ -1,5 +1,6 @@
 """Local HTTP fixture integration checks; never query Douyin or Telegram."""
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 from types import SimpleNamespace
 from douyin_monitor import domain, messages, transport, storage
@@ -62,6 +64,33 @@ class HTTPIntegration(unittest.TestCase):
     def test_retry_after_from_real_http(self):
         with self.assertRaises(m.Problem) as c: m.json_request(self.base+'/limit')
         self.assertEqual(c.exception.retry_after,180)
+
+    def test_telegram_429_honors_both_body_and_header(self):
+        cases = [({}, {'parameters': {'retry_after': 7200}}, 7200),
+                 ({'Retry-After': '620'}, {'parameters': {'retry_after': 300}}, 620),
+                 ({'Retry-After': '310'}, {}, 310),
+                 ({}, {}, 120)]
+        for headers, body, delay in cases:
+            with self.subTest(expected=delay):
+                failure = urllib.error.HTTPError('https://api.telegram.org/', 429, '', headers,
+                                                 io.BytesIO(json.dumps(body).encode()))
+                with patch.object(transport.urllib.request.OpenerDirector, 'open', side_effect=failure):
+                    with self.assertRaises(m.Problem) as caught:
+                        transport.TelegramClient('TEST').get_me()
+                self.assertEqual(caught.exception.retry_after, delay)
+
+    def test_explicit_proxy_is_pinned_even_with_an_environment_exclusion(self):
+        hosts = []
+        def open_request(opener, request, timeout):
+            hosts.append((request.host, request._tunnel_host, request.get_header('Host')))
+            return io.BytesIO(b'{}')
+        with patch.dict(os.environ, {'NO_PROXY': '*', 'HTTPS_PROXY': 'http://ambient.invalid:81'}), patch.object(
+                transport.urllib.request.OpenerDirector, 'open', open_request):
+            url = 'https://api.telegram.org/'
+            m.json_request(url, proxy='http://explicit.invalid:82')
+            m.json_request(url)
+        self.assertEqual(hosts, [('explicit.invalid:82', 'api.telegram.org', 'api.telegram.org'),
+                                 ('api.telegram.org', None, None)])
     def test_real_entrypoint_once_against_local_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); (root/'douyin_session').write_text('0'*32)

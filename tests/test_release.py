@@ -18,7 +18,7 @@ class ReleaseContractTests(unittest.TestCase):
     def test_product_version_is_consistent_across_package_and_deployment(self):
         from douyin_monitor import __version__
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.2.0")
         self.assertEqual(project["version"], __version__)
         docker = (ROOT / "packaging/docker/Dockerfile").read_text()
         self.assertIn(f"/app/releases/{__version__}/venv", docker)
